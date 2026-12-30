@@ -12,10 +12,11 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const QUOTA_CAP_BYTES = 14 * 1024 * 1024 * 1024; // 14 GB strict cap per account
 
-const ADMIN_USER = process.env['Admin-username'] || process.env.ADMIN_USERNAME || 'admin';
-const ADMIN_PASS = process.env['Admin-password'] || process.env.ADMIN_PASSWORD || 'admin123';
-const VIEWER_USER = process.env.username || process.env.VIEWER_USERNAME || 'viewer';
-const VIEWER_PASS = process.env.password || process.env.VIEWER_PASSWORD || 'viewer123';
+function envVal(names,fb){for(const k of names){if(process.env[k]!==undefined)return String(process.env[k]).trim();}const low=Object.fromEntries(Object.entries(process.env).map(([k,v])=>[k.toLowerCase(),v]));for(const k of names){const v=low[k.toLowerCase()];if(v!==undefined)return String(v).trim();}return fb;}
+const ADMIN_USER = envVal(['Admin-username','ADMIN_USERNAME','admin_username'],'admin');
+const ADMIN_PASS = envVal(['Admin-password','ADMIN_PASSWORD','admin_password'],'admin123');
+const VIEWER_USER = envVal(['username','VIEWER_USERNAME','viewer_username'],'viewer');
+const VIEWER_PASS = envVal(['password','VIEWER_PASSWORD','viewer_password'],'viewer123');
 const GOOGLE_CLIENT_ID =
   process.env['Googel-Client-ID'] ||
   process.env.GOOGLE_CLIENT_ID ||
@@ -80,10 +81,11 @@ app.get('/health', (req, res) => {
 });
 
 app.post('/api/auth/login', (req, res) => {
-  const { username, password } = req.body || {};
+  const u = String((req.body||{}).username||'').trim();
+  const p = String((req.body||{}).password||'').trim();
   let role = null;
-  if (username === ADMIN_USER && password === ADMIN_PASS) role = 'admin';
-  else if (username === VIEWER_USER && password === VIEWER_PASS) role = 'viewer';
+  if (u === ADMIN_USER && p === ADMIN_PASS) role = 'admin';
+  else if (u === VIEWER_USER && p === VIEWER_PASS) role = 'viewer';
 
   if (!role) {
     return res.status(401).json({ ok: false, error: 'Invalid credentials' });
