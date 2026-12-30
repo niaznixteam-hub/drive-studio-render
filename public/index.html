@@ -3,64 +3,426 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Drive Studio Render</title>
+  <title>Drive Studio — Render Cloud</title>
   <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <style>
+    :root { --bg:#0b1020; --card:#121a2f; --line:#243154; --txt:#e2e8f0; --mut:#94a3b8; --acc:#3b82f6; --ok:#10b981; --warn:#f59e0b; --bad:#ef4444; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--txt); }
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 18px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+    @media (max-width:860px){ .grid2 { grid-template-columns:1fr; } }
+    input, select { padding:10px 12px; border-radius:9px; border:1px solid var(--line); background:#0c1324; color:var(--txt); width:100%; }
+    .flex1 { flex:1; min-width:180px; }
+    button { padding:10px 14px; border-radius:9px; border:1px solid var(--acc); background:var(--acc); color:#fff; font-weight:600; cursor:pointer; }
+    button.sec { background:transparent; color:var(--txt); border-color:var(--line); }
+    button.bad { background:var(--bad); border-color:var(--bad); }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .badge { font-size:12px; padding:5px 10px; border-radius:999px; background:#1c2948; color:#cbd5e1; font-weight:600; }
+    .gallery { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:12px; margin-top:12px; }
+    .tile { border:1px solid var(--line); border-radius:12px; padding:8px; background:#0d1426; }
+    .thumb { width:100%; height:112px; border-radius:8px; background:#18223d; display:flex; align-items:center; justify-content:center; overflow:hidden; font-size:11px; color:var(--mut); }
+    .thumb img { width:100%; height:100%; object-fit:cover; }
+    .name { font-size:12px; margin-top:6px; font-weight:600; word-break:break-word; }
+    .meta { font-size:11px; color:var(--mut); margin-top:2px; }
+    .bar { height:10px; background:#1b2642; border-radius:999px; overflow:hidden; margin-top:6px; }
+    .bar > i { display:block; height:100%; background:var(--ok); }
+    .modal-bg { position:fixed; inset:0; background:rgba(0,0,0,.65); display:none; align-items:center; justify-content:center; padding:16px; z-index:50; }
+    .modal { max-width:520px; width:100%; background:var(--card); border:1px solid var(--warn); border-radius:14px; padding:18px; }
+    pre { background:#090e1a; border:1px solid var(--line); padding:12px; border-radius:10px; max-height:220px; overflow:auto; font-size:12px; }
+    .hidden { display:none !important; }
+  </style>
 </head>
-<body style="font-family:system-ui;max-width:900px;margin:24px auto;padding:0 16px">
-  <h2>Drive Studio Transfer Wizard</h2>
-  <p>Origin: <code id="orig"></code></p>
-  <input id="cid" placeholder="Google OAuth Client ID" style="width:100%;padding:10px;margin:8px 0" />
-  <div style="display:flex;gap:8px;flex-wrap:wrap">
-    <button onclick="login('src')">1. Source Sign-In</button>
-    <button onclick="login('dst')">2. Dest Sign-In</button>
-    <button onclick="runCopy()">3. Start Copy</button>
+<body>
+<div class="wrap">
+  <!-- LOGIN -->
+  <div id="loginView" class="card" style="max-width:440px;margin:60px auto;">
+    <h2 style="margin:0 0 6px;">Drive Studio Login</h2>
+    <div class="meta" style="margin-bottom:12px;">Admin gets full transfer & 14 GB quota controls. Client/Friend gets view-only gallery.</div>
+    <div style="margin-bottom:10px;"><input id="loginUser" placeholder="Username" /></div>
+    <div style="margin-bottom:12px;"><input id="loginPass" type="password" placeholder="Password" /></div>
+    <button style="width:100%;" onclick="doLogin()">Sign In</button>
+    <div id="loginErr" class="meta" style="color:#fca5a5;margin-top:8px;"></div>
   </div>
-  <pre id="log" style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px;margin-top:12px;border-radius:10px">Ready.</pre>
-  <script>
-    document.getElementById('orig').textContent = location.origin;
-    const tok = {};
-    const log = m => document.getElementById('log').textContent += '\n' + m;
 
-    function login(k) {
-      const id = document.getElementById('cid').value.trim();
-      if (!id) return log('Client ID required');
-      const c = google.accounts.oauth2.initTokenClient({
-        client_id: id,
-        scope: 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email',
-        prompt: 'select_account',
-        callback: async r => {
-          if (!r.access_token) return;
-          tok[k] = r.access_token;
-          const u = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-            headers: { Authorization: 'Bearer ' + r.access_token }
-          }).then(x => x.json());
-          log(k + ': ' + u.email);
-        }
-      });
-      c.requestAccessToken();
+  <!-- APP -->
+  <div id="appView" class="hidden">
+    <div class="card row" style="justify-content:space-between;">
+      <div>
+        <strong id="hdrTitle">Drive Studio</strong>
+        <span class="badge" id="roleBadge"></span>
+      </div>
+      <div class="row">
+        <span class="badge" id="quotaSummary">14 GB Cap Active</span>
+        <button class="sec" onclick="refreshAll()">Refresh</button>
+        <button class="sec" onclick="logout()">Logout</button>
+      </div>
+    </div>
+
+    <!-- ADMIN ONLY -->
+    <div id="adminPanel">
+      <div class="card">
+        <h3 style="margin:0 0 10px;">Connected Google Accounts (14 GB Smart Quota Each)</h3>
+        <div class="row">
+          <button onclick="googleSignIn('pool')">+ Sign in Google Account</button>
+          <input id="manualEmail" class="flex1" placeholder="Or add email manually" />
+          <select id="manualServices" style="width:180px;">
+            <option value="drive,photos">Drive + Photos</option>
+            <option value="drive">Drive only</option>
+            <option value="photos">Photos only</option>
+          </select>
+          <button class="sec" onclick="addManualAccount()">Add Account</button>
+        </div>
+        <div id="accountsList" class="grid2" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <h3 style="margin:0 0 8px;">Left — Source</h3>
+          <div class="row">
+            <select id="srcScope" class="flex1">
+              <option value="both">Google Drive + Google Photos (Both)</option>
+              <option value="drive">Google Drive Only</option>
+              <option value="photos">Google Photos Only</option>
+            </select>
+            <button class="sec" onclick="googleSignIn('src')">Sign in Source</button>
+          </div>
+          <div style="margin-top:8px;"><select id="srcAccount"></select></div>
+          <div class="row" style="margin-top:10px;">
+            <select id="transferMode" class="flex1" onchange="toggleSelectedBox()">
+              <option value="all">All Data</option>
+              <option value="selected">Selected</option>
+            </select>
+          </div>
+          <div id="selectedPicker" class="hidden" style="max-height:180px;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:8px;margin-top:8px;"></div>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 8px;">Right — Destination</h3>
+          <div class="row">
+            <select id="dstService" class="flex1">
+              <option value="drive">Google Drive</option>
+              <option value="photos">Google Photos</option>
+            </select>
+            <button class="sec" onclick="googleSignIn('dst')">Sign in Dest</button>
+          </div>
+          <div style="margin-top:8px;"><select id="dstAccount"></select></div>
+          <div class="row" style="margin-top:12px;">
+            <button onclick="startTransfer()">Done / Start Background Transfer</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin:0 0 8px;">Smart 14 GB Uploader & Duplicate Cleanup</h3>
+        <div class="row">
+          <input type="file" id="uploadFiles" multiple class="flex1" />
+          <select id="uploadService" style="width:170px;">
+            <option value="photos">Photos</option>
+            <option value="drive">Drive</option>
+          </select>
+          <button onclick="startSmartUpload()">Upload (Auto-Split 14 GB)</button>
+          <button class="sec" onclick="cleanDuplicates()">Delete Duplicates</button>
+        </div>
+        <div id="jobsList" style="margin-top:12px;"></div>
+      </div>
+    </div>
+
+    <!-- GALLERY (BOTH ADMIN & CLIENT VIEWER) -->
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <h3 style="margin:0;">Media & Drive Gallery</h3>
+        <div class="row">
+          <select id="galleryFilter" style="width:160px;" onchange="loadGallery()">
+            <option value="all">All Media</option>
+            <option value="photos">Photos</option>
+            <option value="drive">Drive</option>
+          </select>
+        </div>
+      </div>
+      <div id="galleryGrid" class="gallery"></div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin:0 0 8px;">Activity Log</h3>
+      <pre id="logBox">Ready.</pre>
+    </div>
+  </div>
+</div>
+
+<!-- WAITING POPUP -->
+<div id="waitModal" class="modal-bg">
+  <div class="modal">
+    <h3 style="margin:0 0 8px;">Quota Full — Waiting for Another Account</h3>
+    <p id="waitText" class="meta" style="color:var(--txt);"></p>
+    <div class="row" style="margin-top:12px;">
+      <button onclick="googleSignIn('resume')">Sign in New Google Account & Resume</button>
+      <button class="sec" onclick="closeWaitModal()">Close</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const GB = 1024 * 1024 * 1024;
+let token = localStorage.getItem('ds_token') || '';
+let role = localStorage.getItem('ds_role') || '';
+let googleClientId = '';
+let accounts = [];
+let galleryItems = [];
+let activeWaitingJobId = '';
+
+const log = (m) => {
+  const el = document.getElementById('logBox');
+  el.textContent += '\n' + m;
+  el.scrollTop = el.scrollHeight;
+};
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, {
+    ...opts,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...(opts.headers || {})
     }
+  });
+  return res.json();
+}
 
-    async function runCopy() {
-      if (!tok.src || !tok.dst) return log('Both accounts required');
-      const q = encodeURIComponent("trashed=false and mimeType!='application/vnd.google-apps.folder'");
-      const res = await fetch('https://www.googleapis.com/drive/v3/files?q=' + q + '&fields=files(id,name,mimeType)&pageSize=50', {
-        headers: { Authorization: 'Bearer ' + tok.src }
+async function doLogin() {
+  const username = document.getElementById('loginUser').value.trim();
+  const password = document.getElementById('loginPass').value;
+  const r = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password })
+  }).then(x => x.json());
+  if (!r.ok) {
+    document.getElementById('loginErr').textContent = r.error || 'Login failed';
+    return;
+  }
+  token = r.token;
+  role = r.role;
+  googleClientId = r.googleClientId || '';
+  localStorage.setItem('ds_token', token);
+  localStorage.setItem('ds_role', role);
+  showApp();
+}
+
+function logout() {
+  localStorage.removeItem('ds_token');
+  localStorage.removeItem('ds_role');
+  location.reload();
+}
+
+async function showApp() {
+  document.getElementById('loginView').classList.add('hidden');
+  document.getElementById('appView').classList.remove('hidden');
+  document.getElementById('roleBadge').textContent = role.toUpperCase();
+  document.getElementById('adminPanel').classList.toggle('hidden', role !== 'admin');
+  const cfg = await api('/api/config');
+  if (!cfg.ok) return logout();
+  googleClientId = cfg.googleClientId || googleClientId;
+  await refreshAll();
+}
+
+async function refreshAll() {
+  if (role === 'admin') {
+    await Promise.all([loadAccounts(), loadJobs()]);
+  }
+  await loadGallery();
+}
+
+async function addManualAccount(emailOverride) {
+  const email = (emailOverride || document.getElementById('manualEmail').value).trim();
+  if (!email) return;
+  const services = document.getElementById('manualServices').value.split(',');
+  const r = await api('/api/accounts', {
+    method: 'POST',
+    body: JSON.stringify({ email, services })
+  });
+  if (r.ok) {
+    document.getElementById('manualEmail').value = '';
+    log('Account added: ' + email);
+    await loadAccounts();
+    if (activeWaitingJobId) {
+      await resumeJob(activeWaitingJobId);
+    }
+  }
+}
+
+function googleSignIn(purpose) {
+  if (!googleClientId || !window.google?.accounts?.oauth2) {
+    const fallback = prompt('Enter Google email to attach:');
+    if (fallback) addManualAccount(fallback);
+    return;
+  }
+  const tc = google.accounts.oauth2.initTokenClient({
+    client_id: googleClientId,
+    scope: 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email',
+    prompt: 'select_account',
+    callback: async (resp) => {
+      if (!resp || !resp.access_token) return;
+      const u = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: 'Bearer ' + resp.access_token }
       }).then(x => x.json());
-      for (const f of (res.files || [])) {
-        const b = await fetch('https://www.googleapis.com/drive/v3/files/' + f.id + '?alt=media', {
-          headers: { Authorization: 'Bearer ' + tok.src }
-        }).then(x => x.blob());
-        const fd = new FormData();
-        fd.append('metadata', new Blob([JSON.stringify({ name: f.name, mimeType: f.mimeType })], { type: 'application/json' }));
-        fd.append('file', b, f.name);
-        await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
-          method: 'POST',
-          headers: { Authorization: 'Bearer ' + tok.dst },
-          body: fd
-        });
-        log('Copied: ' + f.name);
+      if (u.email) {
+        await addManualAccount(u.email);
+        if (purpose === 'src') document.getElementById('srcAccount').value = u.email;
+        if (purpose === 'dst') document.getElementById('dstAccount').value = u.email;
       }
     }
-  </script>
+  });
+  tc.requestAccessToken();
+}
+
+async function loadAccounts() {
+  const r = await api('/api/accounts');
+  if (!r.ok) return;
+  accounts = r.accounts || [];
+  const list = document.getElementById('accountsList');
+  list.innerHTML = '';
+  const opts = accounts.map(a => `<option value="${a.email}">${a.email} (${(a.usedBytes/GB).toFixed(2)} / 14 GB)</option>`).join('');
+  document.getElementById('srcAccount').innerHTML = opts || '<option value="">No account</option>';
+  document.getElementById('dstAccount').innerHTML = opts || '<option value="">No account</option>';
+
+  accounts.forEach(a => {
+    const pct = Math.min(100, (a.usedBytes / a.capBytes) * 100);
+    const d = document.createElement('div');
+    d.className = 'tile';
+    d.innerHTML = `<strong>${a.email}</strong>
+      <div class="meta">${(a.usedBytes/GB).toFixed(2)} GB / 14.00 GB used</div>
+      <div class="bar"><i style="width:${pct}%"></i></div>`;
+    list.appendChild(d);
+  });
+}
+
+function toggleSelectedBox() {
+  const mode = document.getElementById('transferMode').value;
+  const box = document.getElementById('selectedPicker');
+  box.classList.toggle('hidden', mode !== 'selected');
+  if (mode === 'selected') {
+    box.innerHTML = galleryItems.map(it =>
+      `<label style="display:flex;gap:8px;padding:4px 0;"><input type="checkbox" class="selItem" value="${it.id}" /> ${it.name}</label>`
+    ).join('') || '<div class="meta">No gallery items yet.</div>';
+  }
+}
+
+async function startTransfer() {
+  const mode = document.getElementById('transferMode').value;
+  const selectedIds = Array.from(document.querySelectorAll('.selItem:checked')).map(c => c.value);
+  const items = mode === 'selected' ? galleryItems.filter(g => selectedIds.includes(g.id)) : [];
+  const r = await api('/api/transfers/start', {
+    method: 'POST',
+    body: JSON.stringify({
+      sourceAccount: document.getElementById('srcAccount').value,
+      destAccount: document.getElementById('dstAccount').value,
+      sourceScope: document.getElementById('srcScope').value,
+      destService: document.getElementById('dstService').value,
+      mode,
+      items
+    })
+  });
+  if (r.ok) {
+    log('Background job started: ' + r.job.id);
+    await refreshAll();
+  }
+}
+
+async function startSmartUpload() {
+  const input = document.getElementById('uploadFiles');
+  if (!input.files.length) return;
+  const files = Array.from(input.files).map(f => ({ name: f.name, size: f.size }));
+  const destService = document.getElementById('uploadService').value;
+  const r = await api('/api/uploads/smart', {
+    method: 'POST',
+    body: JSON.stringify({ files, destService })
+  });
+  if (r.ok) {
+    log(r.message);
+    if (r.waitingCount > 0) {
+      activeWaitingJobId = r.job.id;
+      document.getElementById('waitText').textContent = r.message;
+      document.getElementById('waitModal').style.display = 'flex';
+    }
+    await refreshAll();
+  }
+}
+
+async function resumeJob(jobId) {
+  const r = await api('/api/uploads/resume', {
+    method: 'POST',
+    body: JSON.stringify({ jobId })
+  });
+  if (r.ok) {
+    log('Resumed job ' + jobId + '. Remaining waiting: ' + r.remainingWaiting);
+    if (r.remainingWaiting === 0) {
+      activeWaitingJobId = '';
+      closeWaitModal();
+    }
+    await refreshAll();
+  }
+}
+
+function closeWaitModal() {
+  document.getElementById('waitModal').style.display = 'none';
+}
+
+async function cancelJob(id) {
+  await api('/api/jobs/' + id + '/cancel', { method: 'POST' });
+  log('Cancelled job ' + id);
+  await loadJobs();
+}
+
+async function loadJobs() {
+  const r = await api('/api/jobs');
+  if (!r.ok) return;
+  const el = document.getElementById('jobsList');
+  el.innerHTML = (r.jobs || []).map(j => {
+    const pct = j.total ? Math.round((j.completed / j.total) * 100) : 0;
+    return `<div class="tile" style="margin-bottom:8px;">
+      <div class="row" style="justify-content:space-between;">
+        <strong>${j.id}</strong>
+        <span class="badge">${j.status} (${j.completed}/${j.total})</span>
+        ${j.status === 'running' ? `<button class="bad" onclick="cancelJob('${j.id}')">Cancel</button>` : ''}
+      </div>
+      <div class="bar"><i style="width:${pct}%"></i></div>
+    </div>`;
+  }).join('') || '<div class="meta">No background jobs yet.</div>';
+}
+
+async function cleanDuplicates() {
+  const r = await api('/api/media/duplicates/cleanup', { method: 'POST' });
+  if (r.ok) {
+    log(`Duplicates removed: ${r.removed}`);
+    await loadGallery();
+  }
+}
+
+async function deleteMedia(id) {
+  await api('/api/media/' + id, { method: 'DELETE' });
+  await loadGallery();
+}
+
+async function loadGallery() {
+  const type = document.getElementById('galleryFilter').value;
+  const r = await api('/api/gallery?type=' + encodeURIComponent(type));
+  if (!r.ok) return;
+  galleryItems = r.items || [];
+  const grid = document.getElementById('galleryGrid');
+  grid.innerHTML = galleryItems.map(it => `
+    <div class="tile">
+      <div class="thumb">${it.thumb ? `<img src="${it.thumb}" />` : it.category.toUpperCase()}</div>
+      <div class="name">${it.name}</div>
+      <div class="meta">${(it.size / (1024*1024)).toFixed(2)} MB • ${it.accountEmail || ''}</div>
+      ${role === 'admin' ? `<button class="sec" style="margin-top:6px;padding:5px 8px;font-size:11px;" onclick="deleteMedia('${it.id}')">Delete</button>` : ''}
+    </div>
+  `).join('') || '<div class="meta">No items in gallery yet.</div>';
+}
+
+if (token && role) showApp();
+</script>
 </body>
 </html>
