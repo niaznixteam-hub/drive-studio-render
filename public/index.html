@@ -39,11 +39,14 @@
 <div class="wrap">
   <!-- LOGIN -->
   <div id="loginView" class="card" style="max-width:440px;margin:60px auto;">
-    <h2 style="margin:0 0 6px;">Drive Studio Login</h2>
-    <div class="meta" style="margin-bottom:12px;">Admin gets full transfer & 14 GB quota controls. Client/Friend gets view-only gallery.</div>
-    <div style="margin-bottom:10px;"><input id="loginUser" placeholder="Username" /></div>
-    <div style="margin-bottom:12px;"><input id="loginPass" type="password" placeholder="Password" /></div>
-    <button style="width:100%;" onclick="doLogin()">Sign In</button>
+    <h2 style="margin:0 0 6px;">Admin Sign In</h2>
+    <div class="meta" style="margin-bottom:12px;">Admin password se full access milega. Skip/Cancel karne par simple user view khulega.</div>
+    <div style="margin-bottom:10px;"><input id="loginUser" placeholder="Admin username (optional)" /></div>
+    <div style="margin-bottom:12px;"><input id="loginPass" type="password" placeholder="Admin password" /></div>
+    <div class="row">
+      <button style="flex:1;" onclick="doLogin()">Admin Sign In</button>
+      <button class="sec" onclick="skipAsViewer()">Skip / Cancel</button>
+    </div>
     <div id="loginErr" class="meta" style="color:#fca5a5;margin-top:8px;"></div>
   </div>
 
@@ -205,6 +208,21 @@ async function doLogin() {
   }
   token = r.token;
   role = r.role;
+  googleClientId = r.googleClientId || '';
+  localStorage.setItem('ds_token', token);
+  localStorage.setItem('ds_role', role);
+  showApp();
+}
+
+async function skipAsViewer() {
+  const r = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ skip: true })
+  }).then(x => x.json());
+  if (!r.ok) return;
+  token = r.token;
+  role = 'viewer';
   googleClientId = r.googleClientId || '';
   localStorage.setItem('ds_token', token);
   localStorage.setItem('ds_role', role);
