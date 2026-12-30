@@ -229,6 +229,21 @@ async function skipAsViewer() {
   showApp();
 }
 
+async function skipAsViewer() {
+  const r = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ skip: true })
+  }).then(x => x.json());
+  if (!r.ok) return;
+  token = r.token;
+  role = 'viewer';
+  googleClientId = r.googleClientId || '';
+  localStorage.setItem('ds_token', token);
+  localStorage.setItem('ds_role', role);
+  showApp();
+}
+
 function logout() {
   localStorage.removeItem('ds_token');
   localStorage.removeItem('ds_role');
