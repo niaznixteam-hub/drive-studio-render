@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Drive Studio Render</title>
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body style="font-family:system-ui;max-width:900px;margin:24px auto;padding:0 16px">
+  <h2>Drive Studio Transfer Wizard</h2>
+  <p>Origin: <code id="orig"></code></p>
+  <input id="cid" placeholder="Google OAuth Client ID" style="width:100%;padding:10px;margin:8px 0" />
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button onclick="login('src')">1. Source Sign-In</button>
+    <button onclick="login('dst')">2. Dest Sign-In</button>
+    <button onclick="runCopy()">3. Start Copy</button>
+  </div>
+  <pre id="log" style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px;margin-top:12px;border-radius:10px">Ready.</pre>
+  <script>
+    document.getElementById('orig').textContent = location.origin;
+    const tok = {};
+    const log = m => document.getElementById('log').textContent += '\n' + m;
+
+    function login(k) {
+      const id = document.getElementById('cid').value.trim();
+      if (!id) return log('Client ID required');
+      const c = google.accounts.oauth2.initTokenClient({
+        client_id: id,
+        scope: 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/userinfo.email',
+        prompt: 'select_account',
+        callback: async r => {
+          if (!r.access_token) return;
+          tok[k] = r.access_token;
+          const u = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: 'Bearer ' + r.access_token }
+          }).then(x => x.json());
+          log(k + ': ' + u.email);
+        }
+      });
+      c.requestAccessToken();
+    }
+
+    async function runCopy() {
+      if (!tok.src || !tok.dst) return log('Both accounts required');
+      const q = encodeURIComponent("trashed=false and mimeType!='application/vnd.google-apps.folder'");
+      const res = await fetch('https://www.googleapis.com/drive/v3/files?q=' + q + '&fields=files(id,name,mimeType)&pageSize=50', {
+        headers: { Authorization: 'Bearer ' + tok.src }
+      }).then(x => x.json());
+      for (const f of (res.files || [])) {
+        const b = await fetch('https://www.googleapis.com/drive/v3/files/' + f.id + '?alt=media', {
+          headers: { Authorization: 'Bearer ' + tok.src }
+        }).then(x => x.blob());
+        const fd = new FormData();
+        fd.append('metadata', new Blob([JSON.stringify({ name: f.name, mimeType: f.mimeType })], { type: 'application/json' }));
+        fd.append('file', b, f.name);
+        await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + tok.dst },
+          body: fd
+        });
+        log('Copied: ' + f.name);
+      }
+    }
+  </script>
+</body>
+</html>
