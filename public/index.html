@@ -1,193 +1,246 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Drive Studio</title>
-<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;800&display=swap" rel="stylesheet">
-<style>
-*{box-sizing:border-box}
-[hidden]{display:none!important}
-body{margin:0;background:#fff;color:#000;font-family:Manrope,sans-serif;padding-bottom:110px}
-main{max-width:1000px;margin:auto;padding:24px 16px}
-h1{font-size:2.2rem;letter-spacing:-.03em;margin:0 0 20px}
-input,select,button,.btn{font:inherit;padding:12px 16px;border-radius:14px;border:1px solid #ddd;background:#fff;color:#000;text-decoration:none}
-button,.btn{cursor:pointer;font-weight:600;display:inline-block;transition:transform .15s}
-button:active,.btn:active{transform:scale(.95)}
-.hot{background:#000;border-color:#000;color:#fff}
-.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
-.login{max-width:340px;margin:8vh auto;display:grid;gap:10px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(105px,1fr));gap:4px}
-.tile{aspect-ratio:1;padding:0;border:0;border-radius:8px;overflow:hidden;position:relative;background:#f2f2f2}
-.tile img{width:100%;height:100%;object-fit:cover}
-.tile span{position:absolute;right:8px;bottom:6px;color:#fff;text-shadow:0 0 4px #000}
-nav{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(14px + env(safe-area-inset-bottom));width:min(94%,420px);display:flex;padding:6px;background:#fff;border:1px solid #e5e5e5;border-radius:28px;box-shadow:0 10px 30px #0002}
-#pill{position:absolute;top:6px;bottom:6px;left:0;width:0;background:#000;border-radius:22px;transition:left .4s cubic-bezier(.3,1.4,.5,1),width .4s}
-nav a,nav button{position:relative;flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;padding:8px 0;border:0;background:none;color:#000;font-size:.72rem;font-weight:600;text-decoration:none;transition:color .3s}
-nav .on{color:#fff}
-nav svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
-.reels{height:calc(100dvh - 210px);overflow-y:auto;scroll-snap-type:y mandatory;border-radius:18px}
-.reels video{width:100%;height:100%;object-fit:contain;background:#000;scroll-snap-align:start}
-.acct{padding:14px 0;border-bottom:1px solid #eee}
-progress{width:100%;accent-color:#000}
-dialog{width:100%;max-width:100%;height:100dvh;max-height:100%;border:0;padding:12px;background:#fff;color:#000}
-dialog img,dialog video{width:100%;height:calc(100% - 120px);object-fit:contain}
-@media(prefers-reduced-motion:reduce){*{transition:none!important}}
-</style>
-</head>
-<body>
-<main id="app"></main>
-<nav id="nav" hidden>
-  <i id="pill"></i>
-  <a href="#gallery"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m3 17 5-5 5 5 3-3 5 5"/></svg>Gallery</a>
-  <a href="#reels"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m10 8 6 4-6 4z"/></svg>Reels</a>
-  <a href="#accounts" id="admin"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-5 15-5 16 0"/></svg>Accounts</a>
-  <button id="out"><svg viewBox="0 0 24 24"><path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/></svg>Sign out</button>
-</nav>
-<dialog id="box"></dialog>
-<script>
-const $ = s => document.querySelector(s);
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
-const src = (m, k) => `/media/${encodeURIComponent(m.email)}/${m.id}/${k}`;
-const isVideo = m => m.mimeType.startsWith('video/');
-let data = null, shown = [], limit = 60, filter = { type: '', account: '', q: '' };
+const express = require('express');
+const crypto = require('crypto');
+const path = require('path');
+const { Readable } = require('stream');
 
-async function api(url, body) {
-  const r = await fetch(url, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+const app = express();
+const E = process.env;
+const FOLDER = E.MEDIA_FOLDER || '*';
+const BACKUP = 'drive-studio-master-backup.json';
+const API = 'https://www.googleapis.com/drive/v3';
+let state = { master: null, accounts: {}, media: [], logs: [], savedAt: null };
+const sessions = new Map(), pending = new Map(), tokens = new Map(), links = new Map(), thumbs = new Map();
+
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '2mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+const wrap = fn => (req, res) => fn(req, res).catch(e => {
+  console.error(e.message);
+  if (!res.headersSent) res.status(500).json({ error: e.message });
+});
+const log = m => { state.logs.unshift(new Date().toISOString() + ' ' + m); state.logs = state.logs.slice(0, 100); };
+const sidOf = req => (/sid=(\w+)/.exec(req.headers.cookie || '') || [])[1];
+const role = req => sessions.get(sidOf(req));
+const need = admin => (req, res, next) => {
+  if (!role(req) || (admin && role(req) !== 'admin')) return res.status(401).json({ error: 'Please sign in' });
+  next();
+};
+const hash = v => crypto.createHash('sha256').update(String(v)).digest();
+const same = (a, b) => crypto.timingSafeEqual(hash(a), hash(b));
+const key = () => {
+  if (!E.TOKEN_KEY) throw new Error('Set TOKEN_KEY in Render');
+  return hash(E.TOKEN_KEY);
+};
+function seal(text) {
+  const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', key(), iv);
+  const data = Buffer.concat([c.update(text), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), data]).toString('base64');
+}
+function unseal(s) {
+  const b = Buffer.from(s, 'base64'), d = crypto.createDecipheriv('aes-256-gcm', key(), b.subarray(0, 12));
+  d.setAuthTag(b.subarray(12, 28));
+  return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString();
+}
+
+async function oauth(params) {
+  const r = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    body: new URLSearchParams({ client_id: E.GOOGLE_CLIENT_ID, client_secret: E.GOOGLE_CLIENT_SECRET, ...params })
+  });
   const d = await r.json();
-  if (!r.ok) throw new Error(d.error || 'Request failed');
+  if (!r.ok) throw new Error(d.error_description || d.error);
   return d;
 }
-const page = () => location.hash.slice(1) || 'gallery';
-
-function movePill() {
-  const on = $('nav .on');
-  if (on) Object.assign($('#pill').style, { left: on.offsetLeft + 'px', width: on.offsetWidth + 'px' });
+async function access(email) {
+  const c = tokens.get(email);
+  if (c && c.exp > Date.now()) return c.token;
+  const a = state.accounts[email];
+  if (!a) throw new Error('Unknown account');
+  const d = await oauth({ grant_type: 'refresh_token', refresh_token: unseal(a.refresh) });
+  tokens.set(email, { token: d.access_token, exp: Date.now() + (d.expires_in - 60) * 1000 });
+  return d.access_token;
 }
-onresize = movePill;
-
-function draw() {
-  let p = page();
-  if (p === 'login' || !data) return login();
-  if (p === 'accounts' && data.role !== 'admin') p = 'gallery';
-  $('#nav').hidden = false;
-  $('#admin').hidden = data.role !== 'admin';
-  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('on', a.hash === '#' + p));
-  movePill();
-  ({ reels, accounts }[p] || gallery)();
+async function drive(email, url, opts = {}) {
+  const r = await fetch(url.startsWith('http') ? url : API + url, {
+    ...opts, headers: { ...opts.headers, Authorization: 'Bearer ' + await access(email) }
+  });
+  if (!r.ok) throw new Error('Drive error ' + r.status + ' for ' + email);
+  return r.json();
 }
-
-async function route() {
-  $('#box').close();
-  limit = 60;
-  if (page() === 'login') { data = null; return draw(); }
-  const old = data && JSON.stringify(data);
-  if (data) draw();
-  else $('#app').innerHTML = '<p>Loading…</p>';
-  const at = location.hash;
-  const fresh = await api('/api/data').catch(() => null);
-  if (at !== location.hash) return;
-  data = fresh;
-  if (!old || JSON.stringify(data) !== old) draw();
+async function list(email, q, fields) {
+  let files = [], page = '';
+  do {
+    const d = await drive(email, '/files?' + new URLSearchParams({ q, pageSize: 1000, pageToken: page, fields: `nextPageToken,files(${fields})` }));
+    files = files.concat(d.files); page = d.nextPageToken || '';
+  } while (page);
+  return files;
 }
-
-function login() {
-  $('#nav').hidden = true;
-  $('#app').innerHTML = `<div class="login"><h1>Drive Studio</h1>
-  <input id="u" placeholder="Admin username"><input id="p" type="password" placeholder="Password"><button class="hot" id="in">Sign in</button>
-  <input id="c" placeholder="Friends code"><button id="skip">Skip to gallery</button><p id="err"></p></div>`;
-  const go = body => api('/api/login', body)
-    .then(() => { if (location.hash === '#gallery') route(); else location.hash = 'gallery'; })
-    .catch(e => $('#err').textContent = e.message);
-  $('#in').onclick = () => go({ user: $('#u').value, password: $('#p').value });
-  $('#skip').onclick = () => go({ viewer: true, code: $('#c').value });
-}
-
-function gallery() {
-  const emails = [...new Set(data.media.map(m => m.email))];
-  $('#app').innerHTML = `<h1>Memories</h1><div class="row">
-  <input id="q" placeholder="Search by name">
-  <select id="type"><option value="">Photos and videos</option><option value="image">Photos</option><option value="video">Videos</option></select>
-  <select id="account"><option value="">Everyone</option>${emails.map(e => `<option>${esc(e)}</option>`).join('')}</select></div><div id="list"></div>`;
-  for (const k of ['q', 'type', 'account']) {
-    $('#' + k).value = filter[k];
-    $('#' + k).oninput = e => { filter[k] = e.target.value; limit = 60; tiles(); };
+async function sync(email) {
+  const { storageQuota: s } = await drive(email, '/about?fields=storageQuota');
+  Object.assign(state.accounts[email], { used: Number(s.usage || 0), limit: Number(s.limit || 0) });
+  let files = [];
+  if (email !== state.master) {
+    const q = "trashed=false and (mimeType contains 'image/' or mimeType contains 'video/')";
+    const fields = 'id,name,mimeType,size,createdTime,webViewLink,thumbnailLink';
+    if (FOLDER === '*') files = await list(email, q, fields);
+    else {
+      const folders = await list(email, `trashed=false and mimeType='application/vnd.google-apps.folder' and name='${FOLDER.replace(/'/g, "\\'")}'`, 'id');
+      for (const f of folders) files = files.concat(await list(email, `${q} and '${f.id}' in parents`, fields));
+    }
   }
-  tiles();
+  files = files.map(({ thumbnailLink, ...f }) => {
+    if (thumbnailLink) links.set(email + f.id, thumbnailLink);
+    return { ...f, email };
+  });
+  state.accounts[email].count = files.length;
+  state.media = state.media.filter(m => m.email !== email).concat(files)
+    .sort((a, b) => b.createdTime.localeCompare(a.createdTime));
+  log(`Synced ${email}: ${files.length} items`);
 }
 
-function tiles() {
-  shown = data.media.filter(m => m.mimeType.startsWith(filter.type) && (!filter.account || m.email === filter.account) && m.name.toLowerCase().includes(filter.q.toLowerCase()));
-  const months = {};
-  shown.slice(0, limit).forEach((m, i) => {
-    const k = new Date(m.createdTime).toLocaleDateString('en', { month: 'long', year: 'numeric' });
-    (months[k] ||= []).push(`<button class="tile" onclick="view(${i})"><img loading="lazy" decoding="async" src="${src(m, 'thumb')}" alt="${esc(m.name)}">${isVideo(m) ? '<span>▶</span>' : ''}</button>`);
+const findBackup = async email => (await list(email, `name='${BACKUP}' and trashed=false`, 'id'))[0];
+async function backup() {
+  const m = state.master;
+  if (!m) return;
+  let f = await findBackup(m);
+  if (!f) f = await drive(m, '/files', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: BACKUP }) });
+  state.savedAt = new Date().toISOString();
+  await drive(m, `https://www.googleapis.com/upload/drive/v3/files/${f.id}?uploadType=media`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(state)
   });
-  $('#list').innerHTML = Object.entries(months).map(([k, v]) => `<h3>${k}</h3><div class="grid">${v.join('')}</div>`).join('')
-    || '<p>No photos or videos yet. Add a Google account (not the master), then tap Sync all.</p>';
 }
-onscroll = () => {
-  if ($('#list') && limit < shown.length && innerHeight + scrollY > document.body.offsetHeight - 800) {
-    limit += 60;
-    tiles();
+async function restore() {
+  const m = state.master;
+  const f = m && await findBackup(m);
+  if (!f) return;
+  const b = await drive(m, `/files/${f.id}?alt=media`);
+  state.accounts = { ...b.accounts, ...state.accounts };
+  const have = new Set(state.media.map(x => x.email + x.id));
+  state.media = state.media.concat((b.media || []).filter(x => !have.has(x.email + x.id) && x.email !== m));
+  state.savedAt = b.savedAt;
+  log('Restored from backup');
+}
+
+app.get('/health', (req, res) => res.json({ ok: true }));
+
+app.post('/api/login', (req, res) => {
+  const { user = '', password = '', viewer, code = '' } = req.body;
+  let r = 'viewer';
+  if (viewer) {
+    if (E.FRIENDS_CODE && !same(code, E.FRIENDS_CODE)) return res.status(401).json({ error: 'Wrong friends code' });
+  } else {
+    if (!E.ADMIN_PASSWORD) return res.status(500).json({ error: 'Set ADMIN_PASSWORD in Render' });
+    if (!same(user, E.ADMIN_USER || 'admin') || !same(password, E.ADMIN_PASSWORD)) return res.status(401).json({ error: 'Wrong username or password' });
+    r = 'admin';
+    backup().catch(e => log(e.message));
   }
-};
+  const sid = crypto.randomBytes(24).toString('hex');
+  sessions.set(sid, r);
+  res.cookie('sid', sid, { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 7 * 864e5 });
+  res.json({ role: r });
+});
+app.post('/api/logout', (req, res) => { sessions.delete(sidOf(req)); res.clearCookie('sid'); res.json({}); });
 
-function view(i) {
-  const m = shown[i = (i + shown.length) % shown.length], box = $('#box');
-  box.innerHTML = `${isVideo(m) ? `<video src="${src(m, 'file')}" controls autoplay playsinline></video>` : `<img src="${src(m, 'file')}" alt="">`}
-  <div class="row"><button onclick="view(${i - 1})">Previous</button><button onclick="view(${i + 1})">Next</button>
-  <a class="btn" href="${src(m, 'file')}?dl=1">Download</a><a class="btn" target="_blank" rel="noopener" href="${esc(m.webViewLink)}">Open in Drive</a>
-  <button class="hot" onclick="$('#box').close()">Close</button></div>`;
-  if (!box.open) box.showModal();
-}
-$('#box').onclose = () => $('#box').innerHTML = '';
-
-function reels() {
-  const vids = data.media.filter(isVideo);
-  if (!vids.length) return $('#app').innerHTML = '<h1>Reels</h1><p>No videos yet.</p>';
-  let muted = true;
-  $('#app').innerHTML = `<div class="row"><button id="mute">Unmute</button></div><div class="reels">${vids.map(m => `<video data-src="${src(m, 'file')}" loop muted playsinline preload="none"></video>`).join('')}</div>`;
-  const watch = new IntersectionObserver(es => es.forEach(({ target: v, isIntersecting }) => {
-    if (!isIntersecting) return v.pause();
-    if (!v.src) v.src = v.dataset.src;
-    v.muted = muted;
-    v.play().catch(() => {});
-  }), { threshold: .7 });
-  document.querySelectorAll('.reels video').forEach(v => {
-    watch.observe(v);
-    v.onclick = () => v.paused ? v.play() : v.pause();
+app.get('/api/data', need(), (req, res) => {
+  const admin = role(req) === 'admin';
+  res.json({
+    role: role(req), folder: FOLDER, media: state.media,
+    master: admin ? state.master : null, savedAt: admin ? state.savedAt : null, logs: admin ? state.logs : [],
+    accounts: admin ? Object.entries(state.accounts).map(([email, { refresh, ...a }]) => ({ email, ...a })) : []
   });
-  $('#mute').onclick = e => {
-    muted = !muted;
-    document.querySelectorAll('.reels video').forEach(v => v.muted = muted);
-    e.target.textContent = muted ? 'Unmute' : 'Mute';
-  };
-}
+});
 
-function accounts() {
-  const gb = n => (n / 1024 ** 3).toFixed(2);
-  $('#app').innerHTML = `<h1>Accounts</h1><div class="row">
-  <a class="btn hot" href="/oauth/start?master=1">Connect master (backup)</a><a class="btn" href="/oauth/start">Add Google account</a>
-  <button data-a="sync">Sync all</button><button data-a="backup">Back up now</button><button data-a="restore">Restore</button></div>
-  <p>Master: ${esc(data.master || 'not connected')}<br>Last backup: ${data.savedAt ? new Date(data.savedAt).toLocaleString() : 'never'}</p>
-  ${data.accounts.map(a => `<div class="acct"><b>${esc(a.email)}</b>${a.email === data.master ? ' (backup only)' : ''}<br>${gb(a.used || 0)} GB used of 14 GB cap, ${a.count || 0} items<progress max="14" value="${gb(a.used || 0)}"></progress><button data-remove="${esc(a.email)}">Remove account</button></div>`).join('')}
-  <h3>Activity</h3>${data.logs.map(l => `<div>${esc(l)}</div>`).join('')}`;
-  const run = async (button, url, body) => {
-    button.disabled = true;
-    button.textContent = 'Working…';
-    await api(url, body).catch(e => alert(e.message));
-    route().then(draw);
-  };
-  document.querySelectorAll('[data-a]').forEach(b => b.onclick = () => run(b, '/api/' + b.dataset.a, {}));
-  document.querySelectorAll('[data-remove]').forEach(b => b.onclick = () => {
-    if (confirm(`Remove ${b.dataset.remove} from this app? Files stay in Google Drive.`)) run(b, '/api/remove', { email: b.dataset.remove });
-  });
-}
+const redirect = req => `${E.APP_URL || req.protocol + '://' + req.get('host')}/oauth/callback`;
+app.get('/oauth/start', need(true), (req, res) => {
+  if (!E.GOOGLE_CLIENT_ID || !E.GOOGLE_CLIENT_SECRET) return res.status(500).send('Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET');
+  const nonce = crypto.randomBytes(16).toString('hex');
+  pending.set(nonce, req.query.master === '1');
+  res.redirect('https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+    client_id: E.GOOGLE_CLIENT_ID, redirect_uri: redirect(req), response_type: 'code', state: nonce,
+    access_type: 'offline', prompt: 'consent select_account',
+    scope: 'openid email https://www.googleapis.com/auth/drive'
+  }));
+});
+app.get('/oauth/callback', wrap(async (req, res) => {
+  const { code, state: nonce } = req.query;
+  if (!code || !pending.has(nonce)) return res.redirect('/#accounts');
+  const isMaster = pending.get(nonce);
+  pending.delete(nonce);
+  const d = await oauth({ grant_type: 'authorization_code', code, redirect_uri: redirect(req) });
+  const me = await (await fetch('https://openidconnect.googleapis.com/v1/userinfo', { headers: { Authorization: 'Bearer ' + d.access_token } })).json();
+  state.accounts[me.email] = { refresh: seal(d.refresh_token) };
+  tokens.delete(me.email);
+  if (isMaster) { state.master = me.email; await restore(); }
+  await sync(me.email);
+  await backup();
+  res.redirect('/#accounts');
+}));
 
-$('#out').onclick = async () => { await api('/api/logout', {}); data = null; location.hash = 'login'; };
-onhashchange = route;
-route();
-</script>
-</body>
-</html>
+app.post('/api/remove', need(true), wrap(async (req, res) => {
+  const { email } = req.body;
+  if (!state.accounts[email]) return res.status(404).json({ error: 'Account not found' });
+  delete state.accounts[email];
+  tokens.delete(email);
+  state.media = state.media.filter(m => m.email !== email);
+  for (const k of thumbs.keys()) if (k.startsWith(email)) thumbs.delete(k);
+  log('Removed ' + email);
+  if (state.master === email) state.master = null;
+  else await backup();
+  res.json({});
+}));
+app.post('/api/sync', need(true), wrap(async (req, res) => {
+  await Promise.all(Object.keys(state.accounts).map(e => sync(e).catch(x => log(x.message))));
+  await backup();
+  res.json({});
+}));
+app.post('/api/backup', need(true), wrap(async (req, res) => {
+  if (!state.master) throw new Error('Connect a master account first');
+  await backup();
+  res.json({});
+}));
+app.post('/api/restore', need(true), wrap(async (req, res) => { await restore(); res.json({}); }));
+
+app.get('/media/:email/:id/:kind', need(), wrap(async (req, res) => {
+  const { email, id, kind } = req.params;
+  const item = state.media.find(m => m.email === email && m.id === id);
+  if (!item) return res.sendStatus(404);
+  res.set('Cache-Control', 'private, max-age=86400');
+  const auth = async () => ({ Authorization: 'Bearer ' + await access(email) });
+
+  if (kind === 'thumb') {
+    const k = email + id;
+    let hit = thumbs.get(k);
+    if (!hit) {
+      const get = async url => fetch(url.replace(/=s\d+$/, '=s400'), { headers: await auth() });
+      let r = links.has(k) && await get(links.get(k));
+      if (!r || !r.ok) {
+        const { thumbnailLink } = await drive(email, `/files/${id}?fields=thumbnailLink`);
+        if (!thumbnailLink) return res.set('Cache-Control', 'no-store').sendStatus(404);
+        links.set(k, thumbnailLink);
+        r = await get(thumbnailLink);
+      }
+      if (!r.ok) return res.set('Cache-Control', 'no-store').sendStatus(r.status);
+      hit = { type: r.headers.get('content-type'), body: Buffer.from(await r.arrayBuffer()) };
+      thumbs.set(k, hit);
+      if (thumbs.size > 1500) thumbs.delete(thumbs.keys().next().value);
+    }
+    return res.type(hit.type).send(hit.body);
+  }
+
+  const headers = await auth();
+  if (req.headers.range) headers.Range = req.headers.range;
+  const r = await fetch(`${API}/files/${id}?alt=media`, { headers });
+  if (!r.ok) res.set('Cache-Control', 'no-store');
+  res.status(r.status);
+  for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges'])
+    if (r.headers.get(h)) res.set(h, r.headers.get(h));
+  if (req.query.dl) res.attachment(item.name);
+  const body = Readable.fromWeb(r.body);
+  body.on('error', () => res.destroy());
+  res.on('close', () => body.destroy());
+  body.pipe(res);
+}));
+
+require('./transfer')(app, need);
+app.listen(E.PORT || 3000, () => console.log('Drive Studio running'));
