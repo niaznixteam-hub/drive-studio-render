@@ -5,12 +5,11 @@ const { Readable } = require('stream');
 
 const app = express();
 const E = process.env;
-const FOLDER = E.MEDIA_FOLDER || 'Memories';
+const FOLDER = E.MEDIA_FOLDER || '*';
 const BACKUP = 'drive-studio-master-backup.json';
-const CAP = 14 * 1024 ** 3;
 const API = 'https://www.googleapis.com/drive/v3';
 let state = { master: null, accounts: {}, media: [], logs: [], savedAt: null };
-const sessions = new Map(), pending = new Map(), tokens = new Map();
+const sessions = new Map(), pending = new Map(), tokens = new Map(), links = new Map(), thumbs = new Map();
 
 app.set('trust proxy', 1);
 app.use(express.json());
@@ -20,20 +19,18 @@ const wrap = fn => (req, res) => fn(req, res).catch(e => {
   console.error(e.message);
   if (!res.headersSent) res.status(500).json({ error: e.message });
 });
-const log = m => { state.logs.unshift(new Date().toISOString() + ' ' + m); state.logs.length = Math.min(state.logs.length, 100); };
-const session = req => sessions.get((/sid=(\w+)/.exec(req.headers.cookie || '') || [])[1]);
+const log = m => { state.logs.unshift(new Date().toISOString() + ' ' + m); state.logs = state.logs.slice(0, 100); };
+const sidOf = req => (/sid=(\w+)/.exec(req.headers.cookie || '') || [])[1];
+const role = req => sessions.get(sidOf(req));
 const need = admin => (req, res, next) => {
-  const s = session(req);
-  if (!s || (admin && s !== 'admin')) return res.status(401).json({ error: 'Please sign in' });
+  if (!role(req) || (admin && role(req) !== 'admin')) return res.status(401).json({ error: 'Please sign in' });
   next();
 };
-const same = (a, b) => crypto.timingSafeEqual(
-  crypto.createHash('sha256').update(String(a)).digest(),
-  crypto.createHash('sha256').update(String(b)).digest());
-
+const hash = v => crypto.createHash('sha256').update(String(v)).digest();
+const same = (a, b) => crypto.timingSafeEqual(hash(a), hash(b));
 const key = () => {
   if (!E.TOKEN_KEY) throw new Error('Set TOKEN_KEY in Render');
-  return crypto.createHash('sha256').update(E.TOKEN_KEY).digest();
+  return hash(E.TOKEN_KEY);
 };
 function seal(text) {
   const iv = crypto.randomBytes(12), c = crypto.createCipheriv('aes-256-gcm', key(), iv);
@@ -81,15 +78,23 @@ async function list(email, q, fields) {
 }
 async function sync(email) {
   const { storageQuota: s } = await drive(email, '/about?fields=storageQuota');
-  let q = "trashed=false and (mimeType contains 'image/' or mimeType contains 'video/')";
-  let folders = [];
-  if (FOLDER !== '*') folders = await list(email, `trashed=false and mimeType='application/vnd.google-apps.folder' and name='${FOLDER.replace(/'/g, "\\'")}'`, 'id');
+  Object.assign(state.accounts[email], { used: Number(s.usage || 0), limit: Number(s.limit || 0) });
   let files = [];
-  if (FOLDER === '*') files = await list(email, q, 'id,name,mimeType,size,createdTime,webViewLink');
-  for (const f of folders) files = files.concat(await list(email, `${q} and '${f.id}' in parents`, 'id,name,mimeType,size,createdTime,webViewLink'));
-  Object.assign(state.accounts[email], { used: Number(s.usage || 0), limit: Number(s.limit || 0), count: files.length });
-  state.media = state.media.filter(m => m.email !== email)
-    .concat(files.map(f => ({ ...f, email })))
+  if (email !== state.master) {
+    const q = "trashed=false and (mimeType contains 'image/' or mimeType contains 'video/')";
+    const fields = 'id,name,mimeType,size,createdTime,webViewLink,thumbnailLink';
+    if (FOLDER === '*') files = await list(email, q, fields);
+    else {
+      const folders = await list(email, `trashed=false and mimeType='application/vnd.google-apps.folder' and name='${FOLDER.replace(/'/g, "\\'")}'`, 'id');
+      for (const f of folders) files = files.concat(await list(email, `${q} and '${f.id}' in parents`, fields));
+    }
+  }
+  files = files.map(({ thumbnailLink, ...f }) => {
+    if (thumbnailLink) links.set(email + f.id, thumbnailLink);
+    return { ...f, email };
+  });
+  state.accounts[email].count = files.length;
+  state.media = state.media.filter(m => m.email !== email).concat(files)
     .sort((a, b) => b.createdTime.localeCompare(a.createdTime));
   log(`Synced ${email}: ${files.length} items`);
 }
@@ -97,7 +102,7 @@ async function sync(email) {
 const findBackup = async email => (await list(email, `name='${BACKUP}' and trashed=false`, 'id'))[0];
 async function backup() {
   const m = state.master;
-  if (!m) throw new Error('Connect a master account first');
+  if (!m) return;
   let f = await findBackup(m);
   if (!f) f = await drive(m, '/files', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: BACKUP }) });
   state.savedAt = new Date().toISOString();
@@ -112,7 +117,7 @@ async function restore() {
   const b = await drive(m, `/files/${f.id}?alt=media`);
   state.accounts = { ...b.accounts, ...state.accounts };
   const have = new Set(state.media.map(x => x.email + x.id));
-  state.media = state.media.concat((b.media || []).filter(x => !have.has(x.email + x.id)));
+  state.media = state.media.concat((b.media || []).filter(x => !have.has(x.email + x.id) && x.email !== m));
   state.savedAt = b.savedAt;
   log('Restored from backup');
 }
@@ -121,25 +126,26 @@ app.get('/health', (req, res) => res.json({ ok: true }));
 
 app.post('/api/login', (req, res) => {
   const { user = '', password = '', viewer, code = '' } = req.body;
-  let role = 'viewer';
+  let r = 'viewer';
   if (viewer) {
     if (E.FRIENDS_CODE && !same(code, E.FRIENDS_CODE)) return res.status(401).json({ error: 'Wrong friends code' });
   } else {
     if (!E.ADMIN_PASSWORD) return res.status(500).json({ error: 'Set ADMIN_PASSWORD in Render' });
     if (!same(user, E.ADMIN_USER || 'admin') || !same(password, E.ADMIN_PASSWORD)) return res.status(401).json({ error: 'Wrong username or password' });
-    role = 'admin';
+    r = 'admin';
+    backup().catch(e => log(e.message));
   }
   const sid = crypto.randomBytes(24).toString('hex');
-  sessions.set(sid, role);
+  sessions.set(sid, r);
   res.cookie('sid', sid, { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 7 * 864e5 });
-  res.json({ role });
+  res.json({ role: r });
 });
-app.post('/api/logout', (req, res) => { res.clearCookie('sid'); res.json({}); });
+app.post('/api/logout', (req, res) => { sessions.delete(sidOf(req)); res.clearCookie('sid'); res.json({}); });
 
 app.get('/api/data', need(), (req, res) => {
-  const admin = session(req) === 'admin';
+  const admin = role(req) === 'admin';
   res.json({
-    role: session(req), folder: FOLDER, media: state.media,
+    role: role(req), folder: FOLDER, media: state.media,
     master: admin ? state.master : null, savedAt: admin ? state.savedAt : null, logs: admin ? state.logs : [],
     accounts: admin ? Object.entries(state.accounts).map(([email, { refresh, ...a }]) => ({ email, ...a })) : []
   });
@@ -167,31 +173,65 @@ app.get('/oauth/callback', wrap(async (req, res) => {
   tokens.delete(me.email);
   if (isMaster) { state.master = me.email; await restore(); }
   await sync(me.email);
-  if (state.master) await backup();
+  await backup();
   res.redirect('/#accounts');
 }));
 
-app.post('/api/sync', need(true), wrap(async (req, res) => {
-  for (const email of Object.keys(state.accounts)) await sync(email).catch(e => log(e.message));
-  if (state.master) await backup();
+app.post('/api/remove', need(true), wrap(async (req, res) => {
+  const { email } = req.body;
+  if (!state.accounts[email]) return res.status(404).json({ error: 'Account not found' });
+  delete state.accounts[email];
+  tokens.delete(email);
+  state.media = state.media.filter(m => m.email !== email);
+  for (const k of thumbs.keys()) if (k.startsWith(email)) thumbs.delete(k);
+  log('Removed ' + email);
+  if (state.master === email) state.master = null;
+  else await backup();
   res.json({});
 }));
-app.post('/api/backup', need(true), wrap(async (req, res) => { await backup(); res.json({}); }));
+app.post('/api/sync', need(true), wrap(async (req, res) => {
+  await Promise.all(Object.keys(state.accounts).map(e => sync(e).catch(x => log(x.message))));
+  await backup();
+  res.json({});
+}));
+app.post('/api/backup', need(true), wrap(async (req, res) => {
+  if (!state.master) throw new Error('Connect a master account first');
+  await backup();
+  res.json({});
+}));
 app.post('/api/restore', need(true), wrap(async (req, res) => { await restore(); res.json({}); }));
 
 app.get('/media/:email/:id/:kind', need(), wrap(async (req, res) => {
   const { email, id, kind } = req.params;
   const item = state.media.find(m => m.email === email && m.id === id);
   if (!item) return res.sendStatus(404);
-  let url = `${API}/files/${id}?alt=media`;
+  res.set('Cache-Control', 'private, max-age=86400');
+  const auth = async () => ({ Authorization: 'Bearer ' + await access(email) });
+
   if (kind === 'thumb') {
-    const { thumbnailLink } = await drive(email, `/files/${id}?fields=thumbnailLink`);
-    if (!thumbnailLink) return res.sendStatus(404);
-    url = thumbnailLink.replace(/=s\d+$/, '=s500');
+    const k = email + id;
+    let hit = thumbs.get(k);
+    if (!hit) {
+      const get = async url => fetch(url.replace(/=s\d+$/, '=s400'), { headers: await auth() });
+      let r = links.has(k) && await get(links.get(k));
+      if (!r || !r.ok) {
+        const { thumbnailLink } = await drive(email, `/files/${id}?fields=thumbnailLink`);
+        if (!thumbnailLink) return res.set('Cache-Control', 'no-store').sendStatus(404);
+        links.set(k, thumbnailLink);
+        r = await get(thumbnailLink);
+      }
+      if (!r.ok) return res.set('Cache-Control', 'no-store').sendStatus(r.status);
+      hit = { type: r.headers.get('content-type'), body: Buffer.from(await r.arrayBuffer()) };
+      thumbs.set(k, hit);
+      if (thumbs.size > 1500) thumbs.delete(thumbs.keys().next().value);
+    }
+    return res.type(hit.type).send(hit.body);
   }
-  const headers = { Authorization: 'Bearer ' + await access(email) };
+
+  const headers = await auth();
   if (req.headers.range) headers.Range = req.headers.range;
-  const r = await fetch(url, { headers });
+  const r = await fetch(`${API}/files/${id}?alt=media`, { headers });
+  if (!r.ok) res.set('Cache-Control', 'no-store');
   res.status(r.status);
   for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges'])
     if (r.headers.get(h)) res.set(h, r.headers.get(h));
