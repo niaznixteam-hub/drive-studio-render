@@ -9,8 +9,7 @@
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 body{margin:0;background:#fff;color:#000;font-family:Manrope,sans-serif;padding-bottom:110px}
-main{max-width:1000px;margin:auto;padding:24px 16px;animation:in .35s ease}
-@keyframes in{from{opacity:0;transform:translateY(8px)}}
+main{max-width:1000px;margin:auto;padding:24px 16px}
 h1{font-size:2.2rem;letter-spacing:-.03em;margin:0 0 20px}
 input,select,button,.btn{font:inherit;padding:12px 16px;border-radius:14px;border:1px solid #ddd;background:#fff;color:#000;text-decoration:none}
 button,.btn{cursor:pointer;font-weight:600;display:inline-block;transition:transform .15s}
@@ -26,15 +25,14 @@ nav{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(14px + env(sa
 #pill{position:absolute;top:6px;bottom:6px;left:0;width:0;background:#000;border-radius:22px;transition:left .4s cubic-bezier(.3,1.4,.5,1),width .4s}
 nav a,nav button{position:relative;flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;padding:8px 0;border:0;background:none;color:#000;font-size:.72rem;font-weight:600;text-decoration:none;transition:color .3s}
 nav .on{color:#fff}
-nav svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;transition:transform .3s}
-nav .on svg{transform:translateY(-2px) scale(1.1)}
+nav svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .reels{height:calc(100dvh - 210px);overflow-y:auto;scroll-snap-type:y mandatory;border-radius:18px}
 .reels video{width:100%;height:100%;object-fit:contain;background:#000;scroll-snap-align:start}
 .acct{padding:14px 0;border-bottom:1px solid #eee}
 progress{width:100%;accent-color:#000}
 dialog{width:100%;max-width:100%;height:100dvh;max-height:100%;border:0;padding:12px;background:#fff;color:#000}
 dialog img,dialog video{width:100%;height:calc(100% - 120px);object-fit:contain}
-@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
 <body>
@@ -52,7 +50,7 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 const src = (m, k) => `/media/${encodeURIComponent(m.email)}/${m.id}/${k}`;
 const isVideo = m => m.mimeType.startsWith('video/');
-let data, shown = [], filter = { type: '', account: '', q: '' };
+let data = null, shown = [], limit = 60, filter = { type: '', account: '', q: '' };
 
 async function api(url, body) {
   const r = await fetch(url, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
@@ -60,6 +58,7 @@ async function api(url, body) {
   if (!r.ok) throw new Error(d.error || 'Request failed');
   return d;
 }
+const page = () => location.hash.slice(1) || 'gallery';
 
 function movePill() {
   const on = $('nav .on');
@@ -67,20 +66,29 @@ function movePill() {
 }
 onresize = movePill;
 
-async function route() {
-  let page = location.hash.slice(1) || 'gallery';
-  $('#box').close();
-  data = page === 'login' ? null : await api('/api/data').catch(() => null);
-  $('#app').style.animation = 'none';
-  $('#app').offsetWidth;
-  $('#app').style.animation = '';
-  if (!data) return login();
-  if (page === 'accounts' && data.role !== 'admin') page = 'gallery';
+function draw() {
+  let p = page();
+  if (p === 'login' || !data) return login();
+  if (p === 'accounts' && data.role !== 'admin') p = 'gallery';
   $('#nav').hidden = false;
   $('#admin').hidden = data.role !== 'admin';
-  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('on', a.hash === '#' + page));
+  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('on', a.hash === '#' + p));
   movePill();
-  ({ reels, accounts }[page] || gallery)();
+  ({ reels, accounts }[p] || gallery)();
+}
+
+async function route() {
+  $('#box').close();
+  limit = 60;
+  if (page() === 'login') { data = null; return draw(); }
+  const old = data && JSON.stringify(data);
+  if (data) draw();
+  else $('#app').innerHTML = '<p>Loading…</p>';
+  const at = location.hash;
+  const fresh = await api('/api/data').catch(() => null);
+  if (at !== location.hash) return;
+  data = fresh;
+  if (!old || JSON.stringify(data) !== old) draw();
 }
 
 function login() {
@@ -103,7 +111,7 @@ function gallery() {
   <select id="account"><option value="">Everyone</option>${emails.map(e => `<option>${esc(e)}</option>`).join('')}</select></div><div id="list"></div>`;
   for (const k of ['q', 'type', 'account']) {
     $('#' + k).value = filter[k];
-    $('#' + k).oninput = e => { filter[k] = e.target.value; tiles(); };
+    $('#' + k).oninput = e => { filter[k] = e.target.value; limit = 60; tiles(); };
   }
   tiles();
 }
@@ -111,13 +119,19 @@ function gallery() {
 function tiles() {
   shown = data.media.filter(m => m.mimeType.startsWith(filter.type) && (!filter.account || m.email === filter.account) && m.name.toLowerCase().includes(filter.q.toLowerCase()));
   const months = {};
-  shown.forEach((m, i) => {
+  shown.slice(0, limit).forEach((m, i) => {
     const k = new Date(m.createdTime).toLocaleDateString('en', { month: 'long', year: 'numeric' });
-    (months[k] ||= []).push(`<button class="tile" onclick="view(${i})"><img loading="lazy" src="${src(m, 'thumb')}" alt="${esc(m.name)}">${isVideo(m) ? '<span>▶</span>' : ''}</button>`);
+    (months[k] ||= []).push(`<button class="tile" onclick="view(${i})"><img loading="lazy" decoding="async" src="${src(m, 'thumb')}" alt="${esc(m.name)}">${isVideo(m) ? '<span>▶</span>' : ''}</button>`);
   });
   $('#list').innerHTML = Object.entries(months).map(([k, v]) => `<h3>${k}</h3><div class="grid">${v.join('')}</div>`).join('')
-    || `<p>Nothing here yet. Add photos to a Drive folder named “${esc(data.folder)}”, then sync.</p>`;
+    || '<p>No photos or videos yet. Add a Google account (not the master), then tap Sync all.</p>';
 }
+onscroll = () => {
+  if ($('#list') && limit < shown.length && innerHeight + scrollY > document.body.offsetHeight - 800) {
+    limit += 60;
+    tiles();
+  }
+};
 
 function view(i) {
   const m = shown[i = (i + shown.length) % shown.length], box = $('#box');
@@ -154,19 +168,24 @@ function reels() {
 function accounts() {
   const gb = n => (n / 1024 ** 3).toFixed(2);
   $('#app').innerHTML = `<h1>Accounts</h1><div class="row">
-  <a class="btn hot" href="/oauth/start?master=1">Connect master account</a><a class="btn" href="/oauth/start">Add Google account</a>
+  <a class="btn hot" href="/oauth/start?master=1">Connect master (backup)</a><a class="btn" href="/oauth/start">Add Google account</a>
   <button data-a="sync">Sync all</button><button data-a="backup">Back up now</button><button data-a="restore">Restore</button></div>
   <p>Master: ${esc(data.master || 'not connected')}<br>Last backup: ${data.savedAt ? new Date(data.savedAt).toLocaleString() : 'never'}</p>
-  ${data.accounts.map(a => `<div class="acct"><b>${esc(a.email)}</b><br>${gb(a.used || 0)} GB used of 14 GB cap (Google limit ${a.limit ? gb(a.limit) + ' GB' : 'unlimited'}), ${a.count || 0} items<progress max="14" value="${gb(a.used || 0)}"></progress></div>`).join('')}
+  ${data.accounts.map(a => `<div class="acct"><b>${esc(a.email)}</b>${a.email === data.master ? ' (backup only)' : ''}<br>${gb(a.used || 0)} GB used of 14 GB cap, ${a.count || 0} items<progress max="14" value="${gb(a.used || 0)}"></progress><button data-remove="${esc(a.email)}">Remove account</button></div>`).join('')}
   <h3>Activity</h3>${data.logs.map(l => `<div>${esc(l)}</div>`).join('')}`;
-  document.querySelectorAll('[data-a]').forEach(b => b.onclick = async () => {
-    b.disabled = true;
-    await api('/api/' + b.dataset.a, {}).catch(e => alert(e.message));
-    route();
+  const run = async (button, url, body) => {
+    button.disabled = true;
+    button.textContent = 'Working…';
+    await api(url, body).catch(e => alert(e.message));
+    route().then(draw);
+  };
+  document.querySelectorAll('[data-a]').forEach(b => b.onclick = () => run(b, '/api/' + b.dataset.a, {}));
+  document.querySelectorAll('[data-remove]').forEach(b => b.onclick = () => {
+    if (confirm(`Remove ${b.dataset.remove} from this app? Files stay in Google Drive.`)) run(b, '/api/remove', { email: b.dataset.remove });
   });
 }
 
-$('#out').onclick = async () => { await api('/api/logout', {}); location.hash = 'login'; };
+$('#out').onclick = async () => { await api('/api/logout', {}); data = null; location.hash = 'login'; };
 onhashchange = route;
 route();
 </script>
