@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Transfer - Drive Studio</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#fff;color:#000;max-width:900px;margin:auto;padding:20px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}
+.box{border:1px solid #ddd;border-radius:18px;padding:16px;overflow-wrap:anywhere}
+select,button{font:inherit;padding:11px 15px;border-radius:12px;border:1px solid #ddd;background:#fff;color:#000;margin:4px 0;cursor:pointer}
+.hot{background:#000;color:#fff}
+#files{max-height:260px;overflow:auto}
+label{display:block;padding:4px 0}
+</style>
+</head>
+<body>
+<p><a href="/#accounts" style="color:#000">Back</a></p>
+<h1>Transfer</h1>
+<div class="cols">
+  <div class="box">
+    <h3>From</h3>
+    <select id="srcKind"><option value="photos">Google Photos</option><option value="drive">Google Drive</option></select>
+    <button data-side="src">Sign in Google</button>
+    <p id="src">Not signed in</p>
+    <button id="choose">Choose files</button>
+    <div id="files"></div>
+  </div>
+  <div class="box">
+    <h3>To</h3>
+    <select id="dstKind"><option value="drive">Google Drive</option><option value="photos">Google Photos</option></select>
+    <button data-side="dst">Sign in Google</button>
+    <p id="dst">Not signed in</p>
+  </div>
+</div>
+<p><button class="hot" id="start">Start transfer</button> <button id="stop">Stop</button></p>
+<h3 id="sum"></h3>
+<div id="list"></div>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+let kind;
+async function api(url, body) {
+  const r = await fetch(url, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error);
+  return d;
+}
+async function refresh() {
+  const s = await api('/transfer/state').catch(e => ({ error: e.message }));
+  if (s.error) return $('#sum').textContent = 'Please sign in as admin on the main page first.';
+  kind = s.src?.kind;
+  for (const k of ['src', 'dst'])
+    if (s[k]) $('#' + k).textContent = `${s[k].email} (Google ${s[k].kind === 'drive' ? 'Drive' : 'Photos'})`;
+  if (!s.job) return;
+  const done = s.job.items.filter(i => i.status === 'done').length;
+  $('#sum').textContent = `${done} of ${s.job.items.length} uploaded${s.job.running ? ', working…' : ', finished'}`;
+  $('#list').innerHTML = s.job.items.map(i => `<div>${esc(i.name)}: ${esc(i.status)}</div>`).join('');
+}
+document.querySelectorAll('[data-side]').forEach(b => b.onclick = () => {
+  const side = b.dataset.side;
+  location.href = `/transfer/connect?side=${side}&kind=${$('#' + side + 'Kind').value}`;
+});
+$('#choose').onclick = async () => {
+  try {
+    if (kind === 'photos') {
+      const tab = window.open();
+      const { url } = await api('/transfer/pick', {}).catch(e => { tab.close(); throw e; });
+      tab.location = url;
+      return;
+    }
+    $('#files').textContent = 'Loading…';
+    const files = await api('/transfer/files');
+    $('#files').innerHTML = '<label><input type="checkbox" id="all"> <b>Select all</b></label>' +
+      files.map(f => `<label><input type="checkbox" class="f" value="${f.id}"> ${esc(f.name)}</label>`).join('');
+    $('#all').onchange = e => document.querySelectorAll('.f').forEach(c => c.checked = e.target.checked);
+  } catch (e) { alert(e.message); }
+};
+$('#start').onclick = async () => {
+  const all = !!$('#all')?.checked && !document.querySelector('.f:not(:checked)');
+  const ids = all ? [] : [...document.querySelectorAll('.f:checked')].map(c => c.value);
+  await api('/transfer/start', { all, ids }).catch(e => alert(e.message));
+  refresh();
+};
+$('#stop').onclick = () => api('/transfer/stop', {}).then(refresh);
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
