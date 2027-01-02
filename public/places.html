@@ -11,10 +11,14 @@ body{margin:0;font-family:system-ui,sans-serif;padding:14px;max-width:1000px;mar
 .place{border-bottom:1px solid #ddd;padding:12px 0;cursor:pointer}
 .place img{width:64px;height:64px;object-fit:cover;border-radius:8px;margin-right:4px}
 a{color:#000}
+body{padding-bottom:90px}
+nav{position:fixed;left:50%;transform:translateX(-50%);bottom:14px;z-index:1000;display:flex;gap:4px;padding:6px;background:#fff;border:1px solid #ddd;border-radius:28px;box-shadow:0 10px 30px #0002;white-space:nowrap}
+nav a{padding:12px 16px;border-radius:22px;text-decoration:none;font-weight:600}
+nav .on{background:#000;color:#fff}
 </style>
 </head>
 <body>
-<p><a href="/#gallery">Back to gallery</a></p>
+<nav><a href="/#gallery">Gallery</a><a href="/reels.html">Reels</a><a class="on" href="/places.html">Places</a></nav>
 <h1>Places</h1>
 <div id="map"></div>
 <div id="list">Loading…</div>
