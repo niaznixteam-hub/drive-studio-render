@@ -8,7 +8,7 @@ const E = process.env;
 const FOLDER = E.MEDIA_FOLDER || '*';
 const BACKUP = 'drive-studio-master-backup.json';
 const API = 'https://www.googleapis.com/drive/v3';
-let state = { master: null, accounts: {}, media: [], logs: [], savedAt: null };
+let state = { master: null, accounts: {}, media: [], logs: [], savedAt: null, info: {} };
 const pending = new Map(), tokens = new Map(), links = new Map(), thumbs = new Map();
 
 app.set('trust proxy', 1);
@@ -133,6 +133,7 @@ async function restore() {
   const have = new Set(state.media.map(x => x.email + x.id));
   state.media = state.media.concat((b.media || []).filter(x => !have.has(x.email + x.id) && x.email !== m));
   state.savedAt = b.savedAt;
+  state.info = { ...b.info, ...state.info };
   log('Restored from backup');
 }
 
@@ -159,7 +160,12 @@ app.post('/api/logout', (req, res) => { res.clearCookie('sid'); res.json({}); })
 app.get('/api/data', need(), (req, res) => {
   const admin = role(req) === 'admin';
   res.json({
-    role: role(req), folder: FOLDER, media: state.media,
+    role: role(req), folder: FOLDER,
+    media: state.media.map(m => {
+      const i = state.info[m.name];
+      if (!i) return m;
+      return { ...m, createdTime: i.t ? new Date(i.t * 1000).toISOString() : m.createdTime, gps: i.g || m.gps, people: i.p };
+    }).sort((a, b) => b.createdTime.localeCompare(a.createdTime)),
     master: admin ? state.master : null, savedAt: admin ? state.savedAt : null, logs: admin ? state.logs : [],
     accounts: admin ? Object.entries(state.accounts).map(([email, { refresh, ...a }]) => ({ email, ...a })) : []
   });
@@ -215,6 +221,12 @@ app.post('/api/backup', need(true), wrap(async (req, res) => {
 }));
 app.post('/api/restore', need(true), wrap(async (req, res) => { await restore(); res.json({}); }));
 
+// Real date, place and tagged names from a Google Takeout export
+app.post('/api/info', need(true), wrap(async (req, res) => {
+  for (const x of req.body.items || []) state.info[x.n] = { t: x.t, g: x.g, p: x.p };
+  if (req.body.last) await backup();
+  res.json({ matched: state.media.filter(m => state.info[m.name]).length });
+}));
 app.get('/api/share', need(), (req, res) => {
   const { email, id } = req.query;
   res.json({ url: '/share.html?' + new URLSearchParams({ email, id, k: shareKey(email, id) }) });
