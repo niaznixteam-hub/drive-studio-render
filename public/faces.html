@@ -6,23 +6,27 @@
 <script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.14/dist/face-api.js"></script>
 <style>
 body{font-family:system-ui,sans-serif;max-width:900px;margin:auto;padding:20px}
-button{font:inherit;padding:12px 18px;border-radius:24px;border:0;background:#000;color:#fff;cursor:pointer}
+button{font:inherit;padding:10px 16px;border-radius:24px;border:0;background:#000;color:#fff;cursor:pointer}
 #list{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:18px;margin-top:20px;text-align:center}
 canvas{width:120px;height:120px;border-radius:50%;box-shadow:0 8px 24px #0003}
 input{width:100%;font:inherit;text-align:center;border:0;border-bottom:1px solid #ccc;padding:6px}
+progress{width:100%;accent-color:#000}
 a{color:#000}
 </style>
 </head>
 <body>
 <p><a href="/#gallery">Back to gallery</a></p>
 <h1>People</h1>
-<button id="scan">Scan faces</button> <span id="status"></span>
+<button id="scan">Scan new photos</button> <span id="status"></span>
+<progress id="bar" value="0" max="1"></progress>
+<p>Same person twice? Give both circles the same name to join them.</p>
 <div id="list"></div>
 <script>
 const $ = s => document.querySelector(s);
 const MODELS = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.14/model/';
 const url = m => `/media/${encodeURIComponent(m.email)}/${m.id}/thumb?big=1`;
 const distance = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
+const done = m => faces[m.email + m.id]?.every(f => f.s);
 let media = [], faces = {}, people = [];
 
 async function api(path, body) {
@@ -30,70 +34,108 @@ async function api(path, body) {
   if (!r.ok) throw new Error(r.status === 401 ? 'Sign in as admin first' : 'Request failed');
   return r.json();
 }
-const image = src => new Promise((ok, no) => {
+const image = src => new Promise(ok => {
   const i = new Image();
   i.onload = () => ok(i);
-  i.onerror = no;
+  i.onerror = () => ok(null);
   i.src = src;
 });
+const nameOf = d => {
+  let best = '', near = 0.52;
+  for (const p of people) { const x = distance(p.d, d); if (x < near) { near = x; best = p.name; } }
+  return best;
+};
+const add = (g, f) => {
+  g.mean = g.mean.map((v, i) => (v * g.all.length + f.d[i]) / (g.all.length + 1));
+  g.all.push(f);
+};
+
+function group() {
+  const all = media.flatMap(m => (faces[m.email + m.id] || []).filter(f => f.s && f.box[2] > 0.045).map(f => ({ ...f, m })));
+  all.sort((a, b) => b.s * b.box[2] - a.s * a.box[2]);
+  const groups = [];
+  for (const f of all) {
+    let best, near = 0.48;
+    for (const g of groups) { const x = distance(g.mean, f.d); if (x < near) { near = x; best = g; } }
+    if (best) add(best, f);
+    else groups.push({ mean: f.d, all: [f] });
+  }
+  const joined = [];
+  for (const g of groups.sort((a, b) => b.all.length - a.all.length)) {
+    g.name = nameOf(g.all[0].d);
+    const same = joined.find(j => (g.name && j.name === g.name) || (!(g.name && j.name) && distance(j.mean, g.mean) < 0.42));
+    if (same) { g.all.forEach(f => add(same, f)); same.name ||= g.name; }
+    else joined.push(g);
+  }
+  return joined.filter(g => g.name || g.all.length >= 4).sort((a, b) => b.all.length - a.all.length);
+}
 
 function show() {
-  const groups = [];
-  for (const m of media) for (const f of faces[m.email + m.id] || []) {
-    const g = groups.find(g => distance(g.d, f.d) < 0.5);
-    if (g) g.count++;
-    else groups.push({ d: f.d, box: f.box, m, count: 1 });
-  }
   $('#list').innerHTML = '';
-  groups.filter(g => g.count >= 3).sort((a, b) => b.count - a.count).slice(0, 60).forEach(g => {
+  group().slice(0, 60).forEach(g => {
     const card = document.createElement('div'), canvas = document.createElement('canvas'), input = document.createElement('input');
+    const face = g.all[0];
     canvas.width = canvas.height = 240;
-    image(url(g.m)).then(i => {
-      const [x, y, w, h] = g.box, side = Math.max(w * i.width, h * i.height) * 1.4;
+    image(url(face.m)).then(i => {
+      if (!i) return;
+      const [x, y, w, h] = face.box, side = Math.max(w * i.width, h * i.height) * 1.4;
       canvas.getContext('2d').drawImage(i, (x + w / 2) * i.width - side / 2, (y + h / 2) * i.height - side / 2, side, side, 0, 0, 240, 240);
-    }).catch(() => {});
+    });
     input.placeholder = 'Add name';
-    input.value = people.find(p => distance(p.d, g.d) < 0.5)?.name || '';
+    input.value = g.name;
     input.onchange = async () => {
-      await api('/api/person', { name: input.value.trim(), d: g.d }).catch(e => alert(e.message));
-      people = (await api('/api/faces')).people;
+      try {
+        await api('/api/person', { name: input.value.trim(), ds: g.all.slice(0, 12).map(f => f.d) });
+        people = (await api('/api/faces')).people;
+        show();
+      } catch (e) { alert(e.message); }
     };
-    card.append(canvas, input, `${g.count} photos`);
+    card.append(canvas, input, `${new Set(g.all.map(f => f.m)).size} photos`);
     $('#list').append(card);
   });
 }
 
-$('#scan').onclick = async () => {
+async function scan() {
   $('#scan').disabled = true;
   try {
-    $('#status').textContent = 'Loading face models…';
-    await Promise.all(['ssdMobilenetv1', 'faceLandmark68Net', 'faceRecognitionNet'].map(n => faceapi.nets[n].loadFromUri(MODELS)));
-    const todo = media.filter(m => !faces[m.email + m.id]);
+    const todo = media.filter(m => !done(m));
+    if (todo.length) {
+      $('#status').textContent = 'Loading face models…';
+      await Promise.all(['ssdMobilenetv1', 'faceLandmark68Net', 'faceRecognitionNet'].map(n => faceapi.nets[n].loadFromUri(MODELS)));
+    }
+    $('#bar').max = todo.length || 1;
+    const options = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.75 }), loading = [];
     let batch = {};
-    for (const [n, m] of todo.entries()) {
-      $('#status').textContent = `Scanning ${n + 1} of ${todo.length}`;
-      try {
-        const i = await image(url(m));
-        const found = await faceapi.detectAllFaces(i).withFaceLandmarks().withFaceDescriptors();
+    for (let n = 0; n < todo.length; n++) {
+      for (let k = n; k < Math.min(n + 8, todo.length); k++) loading[k] ||= image(url(todo[k]));
+      const m = todo[n], i = await loading[n];
+      delete loading[n];
+      if (i) {
+        const found = await faceapi.detectAllFaces(i, options).withFaceLandmarks().withFaceDescriptors();
         faces[m.email + m.id] = batch[m.email + m.id] = found.map(f => {
           const b = f.detection.box;
-          return { d: Array.from(f.descriptor, v => Math.round(v * 1000) / 1000), box: [b.x / i.width, b.y / i.height, b.width / i.width, b.height / i.height] };
+          return { s: Math.round(f.detection.score * 100) / 100, d: Array.from(f.descriptor, v => Math.round(v * 1000) / 1000), box: [b.x / i.width, b.y / i.height, b.width / i.width, b.height / i.height] };
         });
-      } catch {}
-      if ((n + 1) % 20 === 0) { await api('/api/faces', { faces: batch, last: (n + 1) % 100 === 0 }); batch = {}; show(); }
+      }
+      $('#bar').value = n + 1;
+      $('#status').textContent = `${n + 1} of ${todo.length}`;
+      if ((n + 1) % 20 === 0) { await api('/api/faces', { faces: batch, last: true }); batch = {}; show(); }
     }
-    await api('/api/faces', { faces: batch, last: true });
-    $('#status').textContent = 'Done. Type a name under each face.';
+    if (todo.length) await api('/api/faces', { faces: batch, last: true });
+    $('#bar').value = $('#bar').max;
+    $('#status').textContent = 'All photos scanned';
     show();
   } catch (e) { $('#status').textContent = e.message; }
   $('#scan').disabled = false;
-};
+}
+$('#scan').onclick = scan;
 
 Promise.all([api('/api/data'), api('/api/faces')]).then(([data, saved]) => {
   media = data.media;
   faces = saved.faces;
   people = saved.people;
   show();
+  scan();
 }).catch(e => $('#status').textContent = e.message);
 </script>
 </body>
