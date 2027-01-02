@@ -121,8 +121,8 @@ module.exports = (app, need, core) => {
       const d = await json(s, `${PICKER}/mediaItems?` + new URLSearchParams({ sessionId: session, pageSize: 100, pageToken: page }));
       out = out.concat(d.mediaItems || []); page = d.nextPageToken || '';
     } while (page);
-    return out.map(({ id, mediaFile: m }) => ({
-      id, name: m.filename, type: m.mimeType, key: look(m.filename, m.mediaFileMetadata), url: m.baseUrl + (m.mimeType.startsWith('video/') ? '=dv' : '=d')
+    return out.map(({ id, createTime, mediaFile: m }) => ({
+      id, taken: createTime, name: m.filename, type: m.mimeType, key: look(m.filename, m.mediaFileMetadata), url: m.baseUrl + (m.mimeType.startsWith('video/') ? '=dv' : '=d')
     }));
   }
 
@@ -167,7 +167,7 @@ module.exports = (app, need, core) => {
       if (dst.kind === 'drive') {
         const start = await call(dst, 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
           method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Upload-Content-Type': f.type },
-          body: JSON.stringify({ name: f.name, appProperties: { srcId: mark(f.id) } })
+          body: JSON.stringify({ name: f.name, appProperties: { srcId: mark(f.id) }, createdTime: f.taken, modifiedTime: f.taken })
         });
         await call(dst, start.headers.get('location'), { method: 'PUT', headers: { 'Content-Length': String(size) }, ...file() });
       } else {
