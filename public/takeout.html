@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Import - Drive Studio</title>
+<script src="https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.7.57/dist/zip.min.js"></script>
+<style>body{font-family:system-ui,sans-serif;max-width:600px;margin:auto;padding:20px;line-height:1.5}input{font:inherit;padding:16px 0}a{color:#000}</style>
+</head>
+<body>
+<p><a href="/#accounts">Back</a></p>
+<h1>Import dates and places</h1>
+<p>Choose the ZIP files from Google Takeout. They are read on this device. Only the date, location and names are sent to your app.</p>
+<input type="file" id="files" accept=".zip" multiple>
+<h3 id="status"></h3>
+<script>
+const say = t => document.getElementById('status').textContent = t;
+async function send(items, last) {
+  const r = await fetch('/api/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items, last }) });
+  if (!r.ok) throw new Error(r.status === 401 ? 'Sign in as admin first' : 'Upload failed');
+  return r.json();
+}
+document.getElementById('files').onchange = async e => {
+  try {
+    let items = [], total = 0;
+    for (const file of e.target.files) {
+      const reader = new zip.ZipReader(new zip.BlobReader(file));
+      for (const entry of await reader.getEntries()) {
+        if (entry.directory || !entry.filename.endsWith('.json')) continue;
+        const j = JSON.parse(await entry.getData(new zip.TextWriter()));
+        if (!j.title || !j.photoTakenTime) continue;
+        const g = j.geoData;
+        items.push({ n: j.title, t: Number(j.photoTakenTime.timestamp), g: g && (g.latitude || g.longitude) ? [g.latitude, g.longitude] : undefined, p: j.people?.map(x => x.name) });
+        if (items.length === 500) { await send(items); total += 500; items = []; say(`${total} read…`); }
+      }
+      await reader.close();
+    }
+    const { matched } = await send(items, true);
+    say(`Done. ${total + items.length} read, ${matched} photos and videos matched.`);
+  } catch (err) { say(err.message); }
+};
+</script>
+</body>
+</html>
