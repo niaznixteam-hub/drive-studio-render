@@ -242,6 +242,6 @@ app.get('/media/:email/:id/:kind', need(), wrap(async (req, res) => {
   body.pipe(res);
 }));
 
-require('./transfer')(app, need);
+require('./transfer')(app, need, { state: () => state, list, drive, seal, unseal, log });
 require('./reels')(app, need, { state: () => state, list, drive, access, sync, restore, log });
 app.listen(E.PORT || 3000, () => console.log('Drive Studio running'));
