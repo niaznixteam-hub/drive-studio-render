@@ -65,17 +65,43 @@ module.exports = (app, need) => {
     }));
   }
 
-  async function copy(src, dst, f) {
+  const mark = id => crypto.createHash('sha1').update(id).digest('hex');
+
+  async function existing(dst) {
+    const done = { ids: new Set(), sums: new Set() };
+    let page = '';
+    do {
+      const d = await json(dst, `${DRIVE}/files?` + new URLSearchParams({
+        q: 'trashed=false', pageSize: 1000, pageToken: page, fields: 'nextPageToken,files(md5Checksum,appProperties)'
+      }));
+      for (const x of d.files) {
+        if (x.md5Checksum) done.sums.add(x.md5Checksum);
+        if (x.appProperties?.srcId) done.ids.add(x.appProperties.srcId);
+      }
+      page = d.nextPageToken || '';
+    } while (page);
+    return done;
+  }
+
+  async function copy(src, dst, f, done) {
+    if (done?.ids.has(mark(f.id))) return;
     const tmp = path.join(os.tmpdir(), crypto.randomBytes(8).toString('hex'));
     try {
       const r = await call(src, f.url);
       await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(tmp));
       const size = fs.statSync(tmp).size;
+      let sum;
+      if (done) {
+        const h = crypto.createHash('md5');
+        for await (const chunk of fs.createReadStream(tmp)) h.update(chunk);
+        sum = h.digest('hex');
+        if (done.sums.has(sum)) return;
+      }
       const file = () => ({ body: fs.createReadStream(tmp), duplex: 'half' });
       if (dst.kind === 'drive') {
         const start = await call(dst, 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable', {
           method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Upload-Content-Type': f.type },
-          body: JSON.stringify({ name: f.name })
+          body: JSON.stringify({ name: f.name, appProperties: { srcId: mark(f.id) } })
         });
         await call(dst, start.headers.get('location'), { method: 'PUT', headers: { 'Content-Length': String(size) }, ...file() });
       } else {
@@ -89,6 +115,7 @@ module.exports = (app, need) => {
         const status = d.newMediaItemResults[0].status;
         if (status.code) throw new Error(status.message);
       }
+      if (done) { done.ids.add(mark(f.id)); done.sums.add(sum); }
     } finally {
       fs.rmSync(tmp, { force: true });
     }
@@ -97,7 +124,13 @@ module.exports = (app, need) => {
   async function run(src, dst) {
     const base = E.RENDER_EXTERNAL_URL;
     const awake = setInterval(() => base && fetch(base + '/health').catch(() => {}), 5 * 60000);
-    let fresh = Date.now();
+    let fresh = Date.now(), done = null;
+    try {
+      if (dst.kind === 'drive') done = await existing(dst);
+    } catch (e) {
+      job.items.forEach(f => f.status = 'failed: ' + e.message);
+      job.stop = true;
+    }
     for (const f of job.items) {
       if (job.stop) break;
       f.status = 'copying';
@@ -107,7 +140,7 @@ module.exports = (app, need) => {
           job.items.forEach(x => x.url = urls.get(x.id) || x.url);
           fresh = Date.now();
         }
-        await copy(src, dst, f);
+        await copy(src, dst, f, done);
         f.status = 'done';
       } catch (e) {
         f.status = 'failed: ' + e.message;
