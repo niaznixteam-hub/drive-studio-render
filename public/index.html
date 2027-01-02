@@ -147,23 +147,8 @@ function view(i) {
 }
 $('#box').onclose = () => $('#box').innerHTML = '';
 
-async function reels() {
-  $('#app').innerHTML = '<h1>Reels</h1><p>Loading…</p>';
-  const d = await api('/reels/list').catch(e => ({ reels: [], status: e.message }));
-  if (page() !== 'reels') return;
-  $('#app').innerHTML = `<h1>Reels</h1><div class="row">${data.role === 'admin' ? `<button class="hot" id="make"${d.busy ? ' disabled' : ''}>Make this week's videos</button>` : ''}</div>
-  <p>${esc(d.status)}</p><div class="reels">${d.reels.map(r => `<section style="height:100%;scroll-snap-align:start;display:flex;flex-direction:column">
-  <video style="min-height:0;flex:1" src="/reels/video/${r.id}" controls loop playsinline preload="none"></video>
-  <div class="row"><b>${esc(r.name)}</b><button data-save="${r.id}"${r.saved ? ' disabled' : ''}>${r.saved ? 'Saved' : 'Save'}</button></div></section>`).join('') || '<p>No videos yet.</p>'}</div>
-  <p><small>Music: Tanner Helland, github.com/tannerhelland/free-music (CC BY 4.0), trimmed to fit.</small></p>`;
-  const watch = new IntersectionObserver(es => es.forEach(({ target: v, isIntersecting }) => {
-    if (isIntersecting) v.play().catch(() => {}); else v.pause();
-  }), { threshold: .7 });
-  document.querySelectorAll('.reels video').forEach(v => watch.observe(v));
-  document.querySelectorAll('[data-save]').forEach(b => b.onclick = async () => {
-    await api('/reels/save', { id: b.dataset.save }).then(() => { b.textContent = 'Saved'; b.disabled = true; }).catch(e => alert(e.message));
-  });
-  if ($('#make')) $('#make').onclick = async () => { await api('/reels/make', {}); setTimeout(reels, 2000); };
+function reels() {
+  location.href = '/reels.html';
 }
 
 function accounts() {
