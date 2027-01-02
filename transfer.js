@@ -14,9 +14,70 @@ const SCOPES = {
   'dst-drive': 'drive.file', 'dst-photos': 'photoslibrary.appendonly'
 };
 
-module.exports = (app, need) => {
+module.exports = (app, need, core) => {
   const sides = {}, pending = new Map();
   let job = null, session = null;
+
+  // Sign-ins and progress are kept encrypted in the master Drive
+  const STORE = 'drive-studio-transfer.json';
+  let saved = {}, writing = Promise.resolve(), loadedFor = null;
+  const find = async m => (await core.list(m, `name='${STORE}' and trashed=false`, 'id'))[0];
+
+  function persist() {
+    writing = writing.then(async () => {
+      const m = core.state().master;
+      if (!m) return;
+      if (job) saved = { ...saved, running: job.running && !job.stop, done: job.items.filter(i => i.status === 'done' || i.status === 'skipped').map(i => i.id) };
+      const data = core.seal(JSON.stringify({ ...saved, sides, session }));
+      let f = await find(m);
+      if (!f) f = await core.drive(m, '/files', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: STORE }) });
+      await core.drive(m, `https://www.googleapis.com/upload/drive/v3/files/${f.id}?uploadType=media`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ data })
+      });
+    }).catch(e => core.log('Transfer backup failed: ' + e.message));
+    return writing;
+  }
+
+  async function begin(ids, all) {
+    const { src, dst } = sides;
+    if (!src || !dst) throw new Error('Sign in to both sides');
+    if (job?.running) throw new Error('A transfer is already running');
+    let items;
+    if (src.kind === 'photos') {
+      if (!session) throw new Error('Choose photos first');
+      items = await pickedFiles(src);
+    } else {
+      if (!all && !ids?.length) ({ ids, all } = saved);
+      const want = new Set(ids);
+      items = (await driveFiles(src)).filter(f => all || want.has(f.id));
+    }
+    if (!items.length) throw new Error('Nothing selected');
+    const route = `${src.email}>${dst.email}:${dst.kind}`;
+    const before = new Set(saved.route === route ? saved.done : []);
+    saved = { route, ids, all, done: [...before] };
+    job = { running: true, scanning: true, items: items.map(f => ({ ...f, status: before.has(f.id) ? 'skipped' : 'waiting' })) };
+    persist();
+    run(src, dst);
+  }
+
+  async function resume() {
+    const m = core.state().master;
+    if (!m || m === loadedFor) return;
+    loadedFor = m;
+    try {
+      const f = await find(m);
+      if (!f) return void persist();
+      const { data } = await core.drive(m, `/files/${f.id}?alt=media`);
+      const { sides: old, session: oldSession, ...rest } = JSON.parse(core.unseal(data));
+      if (job?.running) return;
+      saved = rest;
+      if (!sides.src && !sides.dst) { Object.assign(sides, old); session = oldSession; }
+      if (rest.running) await begin(rest.ids, rest.all);
+    } catch (e) {
+      core.log('Transfer could not resume, choose files and press Start: ' + e.message);
+    }
+  }
+  setInterval(resume, 15000).unref();
 
   async function token(body) {
     const r = await fetch('https://oauth2.googleapis.com/token', {
@@ -154,9 +215,11 @@ module.exports = (app, need) => {
       } catch (e) {
         f.status = 'failed: ' + e.message;
       }
+      persist();
     }
     clearInterval(awake);
     job.running = false;
+    persist();
   }
 
   const wrap = fn => (req, res) => fn(req, res).catch(e => res.status(400).json({ error: e.message }));
@@ -183,6 +246,7 @@ module.exports = (app, need) => {
       s.email = (await json(s, 'https://openidconnect.googleapis.com/v1/userinfo')).email;
       sides[p.side] = s;
       if (p.side === 'src') session = null;
+      persist();
     }
     res.redirect('/transfer.html');
   }));
@@ -199,24 +263,12 @@ module.exports = (app, need) => {
     if (sides.src?.kind !== 'photos') throw new Error('Sign in to a Photos source first');
     const d = await post(sides.src, `${PICKER}/sessions`, {});
     session = d.id;
+    persist();
     res.json({ url: d.pickerUri + '/autoclose' });
   }));
   app.post('/transfer/start', admin, wrap(async (req, res) => {
-    const { src, dst } = sides, { ids, all } = req.body;
-    if (!src || !dst) throw new Error('Sign in to both sides');
-    if (job?.running) throw new Error('A transfer is already running');
-    let items;
-    if (src.kind === 'photos') {
-      if (!session) throw new Error('Choose photos first');
-      items = await pickedFiles(src);
-    } else {
-      const want = new Set(ids);
-      items = (await driveFiles(src)).filter(f => all || want.has(f.id));
-    }
-    if (!items.length) throw new Error('Nothing selected');
-    job = { running: true, scanning: true, items: items.map(f => ({ ...f, status: 'waiting' })) };
-    run(src, dst);
+    await begin(req.body.ids, req.body.all);
     res.json({});
   }));
-  app.post('/transfer/stop', admin, (req, res) => { if (job) job.stop = true; res.json({}); });
+  app.post('/transfer/stop', admin, (req, res) => { if (job) job.stop = true; persist(); res.json({}); });
 };
