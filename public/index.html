@@ -119,6 +119,7 @@ function gallery() {
     if (!people[n] || (m.people.length === 1 && !isVideo(m))) people[n] = m;
   }));
   $('#people').innerHTML = Object.entries(people).map(([n, m]) => `<button data-person="${esc(n)}" style="border:0;padding:0;font-size:.75rem"><img src="${src(m, 'thumb')}" alt="" style="width:64px;height:64px;border-radius:50%;object-fit:cover;display:block">${esc(n)}</button>`).join('');
+  if (data.role === 'admin') $('#people').insertAdjacentHTML('beforeend', '<a class="btn" href="/faces.html" style="white-space:nowrap;align-self:center">Find faces</a>');
   document.querySelectorAll('[data-person]').forEach(b => b.onclick = () => {
     filter.q = filter.q === b.dataset.person ? '' : b.dataset.person;
     $('#q').value = filter.q;
