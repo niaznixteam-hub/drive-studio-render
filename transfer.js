@@ -52,6 +52,10 @@ module.exports = (app, need, core) => {
       items = (await driveFiles(src)).filter(f => all || want.has(f.id));
     }
     if (!items.length) throw new Error('Nothing selected');
+    // Keep Google Photos' real capture date for each selected file
+    const info = core.state().info;
+    for (const f of items) if (f.taken) info[f.name] = { ...info[f.name], t: Math.floor(Date.parse(f.taken) / 1000) };
+    core.backup().catch(e => core.log(e.message));
     const route = `${src.email}>${dst.email}:${dst.kind}`;
     const before = new Set(saved.route === route ? saved.done : []);
     saved = { route, ids, all, done: [...before] };
