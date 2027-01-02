@@ -35,6 +35,7 @@ label{display:block;padding:4px 0}
 </div>
 <p><button class="hot" id="start">Start transfer</button> <button id="stop">Stop</button></p>
 <h3 id="sum"></h3>
+<progress id="bar" max="100" value="0" style="width:100%;accent-color:#000"></progress>
 <div id="list"></div>
 <script>
 const $ = s => document.querySelector(s);
@@ -53,9 +54,14 @@ async function refresh() {
   for (const k of ['src', 'dst'])
     if (s[k]) $('#' + k).textContent = `${s[k].email} (Google ${s[k].kind === 'drive' ? 'Drive' : 'Photos'})`;
   if (!s.job) return;
-  const done = s.job.items.filter(i => i.status === 'done').length;
-  $('#sum').textContent = `${done} of ${s.job.items.length} uploaded${s.job.running ? ', working…' : ', finished'}`;
-  $('#list').innerHTML = s.job.items.map(i => `<div>${esc(i.name)}: ${esc(i.status)}</div>`).join('');
+  const all = s.job.items, pick = t => all.filter(i => i.status.startsWith(t));
+  const done = pick('done'), skipped = pick('skipped'), failed = pick('failed');
+  const percent = Math.floor((done.length + skipped.length) / all.length * 100);
+  $('#bar').value = percent;
+  $('#sum').textContent = s.job.scanning ? 'Scanning the destination Drive…'
+    : `${percent}% of ${all.length}: ${skipped.length} already there, ${done.length} uploaded now, ${failed.length} failed, ${pick('waiting').length + pick('copying').length} left${s.job.running ? '' : ' (stopped)'}`;
+  const show = (title, items) => `<div class="box"><h3>${title} (${items.length})</h3>${items.map(i => `<div>${esc(i.name)}${i.status.startsWith('failed') ? ': ' + esc(i.status) : ''}</div>`).join('')}</div>`;
+  $('#list').innerHTML = '<div class="cols">' + show('Already there', skipped) + show('Copying and uploaded', [...pick('copying'), ...done, ...failed]) + '</div>';
 }
 document.querySelectorAll('[data-side]').forEach(b => b.onclick = () => {
   const side = b.dataset.side;
