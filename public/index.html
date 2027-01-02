@@ -48,7 +48,7 @@ dialog img,dialog video{width:100%;height:calc(100% - 120px);object-fit:contain}
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
-const src = (m, k) => `/media/${encodeURIComponent(m.email)}/${m.id}/${k}`;
+const src = (m, k) => m.reel ? `/reels/video/${m.id}` : `/media/${encodeURIComponent(m.email)}/${m.id}/${k}`;
 const isVideo = m => m.mimeType.startsWith('video/');
 let data = null, shown = [], limit = 60, filter = { type: '', account: '', q: '' };
 
@@ -105,7 +105,7 @@ function login() {
 
 function gallery() {
   const emails = [...new Set(data.media.map(m => m.email))];
-  $('#app').innerHTML = `<h1>Memories</h1><div class="row">
+  $('#app').innerHTML = `<h1>Memories</h1><div id="saved"></div><div class="row">
   <input id="q" placeholder="Search by name">
   <select id="type"><option value="">Photos and videos</option><option value="image">Photos</option><option value="video">Videos</option></select>
   <select id="account"><option value="">Everyone</option>${emails.map(e => `<option>${esc(e)}</option>`).join('')}</select></div><div id="list"></div>`;
@@ -114,6 +114,10 @@ function gallery() {
     $('#' + k).oninput = e => { filter[k] = e.target.value; limit = 60; tiles(); };
   }
   tiles();
+  api('/reels/list').then(d => {
+    const kept = d.reels.filter(r => r.saved);
+    if ($('#saved') && kept.length) $('#saved').innerHTML = `<h3>Saved videos</h3><div class="row">${kept.map(r => `<a class="btn" href="/reels/video/${r.id}" target="_blank">▶ ${esc(r.name)}</a>`).join('')}</div>`;
+  }).catch(() => {});
 }
 
 function tiles() {
@@ -143,33 +147,30 @@ function view(i) {
 }
 $('#box').onclose = () => $('#box').innerHTML = '';
 
-function reels() {
-  const vids = data.media.filter(isVideo);
-  if (!vids.length) return $('#app').innerHTML = '<h1>Reels</h1><p>No videos yet.</p>';
-  let muted = true;
-  $('#app').innerHTML = `<div class="row"><button id="mute">Unmute</button></div><div class="reels">${vids.map(m => `<video data-src="${src(m, 'file')}" loop muted playsinline preload="none"></video>`).join('')}</div>`;
+async function reels() {
+  $('#app').innerHTML = '<h1>Reels</h1><p>Loading…</p>';
+  const d = await api('/reels/list').catch(e => ({ reels: [], status: e.message }));
+  if (page() !== 'reels') return;
+  $('#app').innerHTML = `<h1>Reels</h1><div class="row">${data.role === 'admin' ? `<button class="hot" id="make"${d.busy ? ' disabled' : ''}>Make this week's videos</button>` : ''}</div>
+  <p>${esc(d.status)}</p><div class="reels">${d.reels.map(r => `<section style="height:100%;scroll-snap-align:start;display:flex;flex-direction:column">
+  <video style="min-height:0;flex:1" src="/reels/video/${r.id}" controls loop playsinline preload="none"></video>
+  <div class="row"><b>${esc(r.name)}</b><button data-save="${r.id}"${r.saved ? ' disabled' : ''}>${r.saved ? 'Saved' : 'Save'}</button></div></section>`).join('') || '<p>No videos yet.</p>'}</div>
+  <p><small>Music: Tanner Helland, github.com/tannerhelland/free-music (CC BY 4.0), trimmed to fit.</small></p>`;
   const watch = new IntersectionObserver(es => es.forEach(({ target: v, isIntersecting }) => {
-    if (!isIntersecting) return v.pause();
-    if (!v.src) v.src = v.dataset.src;
-    v.muted = muted;
-    v.play().catch(() => {});
+    if (isIntersecting) v.play().catch(() => {}); else v.pause();
   }), { threshold: .7 });
-  document.querySelectorAll('.reels video').forEach(v => {
-    watch.observe(v);
-    v.onclick = () => v.paused ? v.play() : v.pause();
+  document.querySelectorAll('.reels video').forEach(v => watch.observe(v));
+  document.querySelectorAll('[data-save]').forEach(b => b.onclick = async () => {
+    await api('/reels/save', { id: b.dataset.save }).then(() => { b.textContent = 'Saved'; b.disabled = true; }).catch(e => alert(e.message));
   });
-  $('#mute').onclick = e => {
-    muted = !muted;
-    document.querySelectorAll('.reels video').forEach(v => v.muted = muted);
-    e.target.textContent = muted ? 'Unmute' : 'Mute';
-  };
+  if ($('#make')) $('#make').onclick = async () => { await api('/reels/make', {}); setTimeout(reels, 2000); };
 }
 
 function accounts() {
   const gb = n => (n / 1024 ** 3).toFixed(2);
   $('#app').innerHTML = `<h1>Accounts</h1><div class="row">
   <a class="btn hot" href="/oauth/start?master=1">Connect master (backup)</a><a class="btn" href="/oauth/start">Add Google account</a>
-  <button data-a="sync">Sync all</button><button data-a="backup">Back up now</button><button data-a="restore">Restore</button><a class="btn" href="/transfer.html">Transfer photos</a></div>
+  <button data-a="sync">Sync all</button><button data-a="backup">Back up now</button><button data-a="restore">Restore</button><a class="btn" href="/transfer.html">Transfer photos</a><a class="btn" href="/reels/master-key" target="_blank">Show master key</a></div>
   <p>Master: ${esc(data.master || 'not connected')}<br>Last backup: ${data.savedAt ? new Date(data.savedAt).toLocaleString() : 'never'}</p>
   ${data.accounts.map(a => `<div class="acct"><b>${esc(a.email)}</b>${a.email === data.master ? ' (backup only)' : ''}<br>${gb(a.used || 0)} GB used of 14 GB cap, ${a.count || 0} items<progress max="14" value="${gb(a.used || 0)}"></progress><button data-remove="${esc(a.email)}">Remove account</button></div>`).join('')}
   <h3>Activity</h3>${data.logs.map(l => `<div>${esc(l)}</div>`).join('')}`;
