@@ -41,6 +41,7 @@ dialog img,dialog video{width:100%;height:calc(100% - 120px);object-fit:contain}
   <i id="pill"></i>
   <a href="#gallery"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m3 17 5-5 5 5 3-3 5 5"/></svg>Gallery</a>
   <a href="#reels"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="m10 8 6 4-6 4z"/></svg>Reels</a>
+  <a href="/places.html"><svg viewBox="0 0 24 24"><path d="M12 21s7-6 7-12a7 7 0 0 0-14 0c0 6 7 12 7 12z"/><circle cx="12" cy="9" r="2.5"/></svg>Places</a>
   <a href="#accounts" id="admin"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-5 15-5 16 0"/></svg>Accounts</a>
   <button id="out"><svg viewBox="0 0 24 24"><path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/></svg>Sign out</button>
 </nav>
@@ -105,14 +106,25 @@ function login() {
 
 function gallery() {
   const emails = [...new Set(data.media.map(m => m.email))];
-  $('#app').innerHTML = `<h1>Memories</h1><p><a class="btn" href="/places.html">Places map</a></p><div id="saved"></div><div class="row">
-  <input id="q" placeholder="Search by name">
+  $('#app').innerHTML = `<h1>Memories</h1><div id="saved"></div><div id="people" style="display:flex;gap:12px;overflow-x:auto;padding-bottom:10px"></div><div class="row">
+  <input id="q" placeholder="Search people, date or name">
   <select id="type"><option value="">Photos and videos</option><option value="image">Photos</option><option value="video">Videos</option></select>
   <select id="account"><option value="">Everyone</option>${emails.map(e => `<option>${esc(e)}</option>`).join('')}</select></div><div id="list"></div>`;
   for (const k of ['q', 'type', 'account']) {
     $('#' + k).value = filter[k];
     $('#' + k).oninput = e => { filter[k] = e.target.value; limit = 60; tiles(); };
   }
+  const people = {};
+  data.media.forEach(m => (m.people || []).forEach(n => {
+    if (!people[n] || (m.people.length === 1 && !isVideo(m))) people[n] = m;
+  }));
+  $('#people').innerHTML = Object.entries(people).map(([n, m]) => `<button data-person="${esc(n)}" style="border:0;padding:0;font-size:.75rem"><img src="${src(m, 'thumb')}" alt="" style="width:64px;height:64px;border-radius:50%;object-fit:cover;display:block">${esc(n)}</button>`).join('');
+  document.querySelectorAll('[data-person]').forEach(b => b.onclick = () => {
+    filter.q = filter.q === b.dataset.person ? '' : b.dataset.person;
+    $('#q').value = filter.q;
+    limit = 60;
+    tiles();
+  });
   tiles();
   api('/reels/list').then(d => {
     const kept = d.reels.filter(r => r.saved);
@@ -121,7 +133,7 @@ function gallery() {
 }
 
 function tiles() {
-  shown = data.media.filter(m => m.mimeType.startsWith(filter.type) && (!filter.account || m.email === filter.account) && m.name.toLowerCase().includes(filter.q.toLowerCase()));
+  shown = data.media.filter(m => m.mimeType.startsWith(filter.type) && (!filter.account || m.email === filter.account) && [m.name, ...(m.people || []), new Date(m.createdTime).toLocaleDateString('en', { day: 'numeric', month: 'long', year: 'numeric' })].join(' ').toLowerCase().includes(filter.q.toLowerCase()));
   const months = {};
   shown.slice(0, limit).forEach((m, i) => {
     const k = new Date(m.createdTime).toLocaleDateString('en', { month: 'long', year: 'numeric' });
@@ -173,7 +185,7 @@ function accounts() {
   const gb = n => (n / 1024 ** 3).toFixed(2);
   $('#app').innerHTML = `<h1>Accounts</h1><div class="row">
   <a class="btn hot" href="/oauth/start?master=1">Connect master (backup)</a><a class="btn" href="/oauth/start">Add Google account</a>
-  <button data-a="sync">Sync all</button><button data-a="backup">Back up now</button><button data-a="restore">Restore</button><a class="btn" href="/transfer.html">Transfer photos</a><a class="btn" href="/reels/master-key" target="_blank">Show master key</a></div>
+  <button data-a="sync">Sync all</button><button data-a="backup">Back up now</button><button data-a="restore">Restore</button><a class="btn" href="/transfer.html">Transfer photos</a><a class="btn" href="/takeout.html">Import dates and places</a><a class="btn" href="/reels/master-key" target="_blank">Show master key</a></div>
   <p>Master: ${esc(data.master || 'not connected')}<br>Last backup: ${data.savedAt ? new Date(data.savedAt).toLocaleString() : 'never'}</p>
   ${data.accounts.map(a => `<div class="acct"><b>${esc(a.email)}</b>${a.email === data.master ? ' (backup only)' : ''}<br>${gb(a.used || 0)} GB used of 14 GB cap, ${a.count || 0} items<progress max="14" value="${gb(a.used || 0)}"></progress><button data-remove="${esc(a.email)}">Remove account</button></div>`).join('')}
   <h3>Activity</h3>${data.logs.map(l => `<div>${esc(l)}</div>`).join('')}`;
