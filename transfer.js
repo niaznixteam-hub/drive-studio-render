@@ -36,7 +36,7 @@ module.exports = (app, need) => {
     return s.access;
   }
   async function call(s, url, opts = {}) {
-    const r = await fetch(url, { ...opts, headers: { ...opts.headers, Authorization: 'Bearer ' + await access(s) } });
+    const r = await fetch(url, { signal: AbortSignal.timeout(10 * 60000), ...opts, headers: { ...opts.headers, Authorization: 'Bearer ' + await access(s) } });
     if (!r.ok) throw new Error(`Google ${r.status}: ${(await r.text()).slice(0, 200)}`);
     return r;
   }
@@ -61,20 +61,25 @@ module.exports = (app, need) => {
       out = out.concat(d.mediaItems || []); page = d.nextPageToken || '';
     } while (page);
     return out.map(({ id, mediaFile: m }) => ({
-      id, name: m.filename, type: m.mimeType, url: m.baseUrl + (m.mimeType.startsWith('video/') ? '=dv' : '=d')
+      id, name: m.filename, type: m.mimeType, key: look(m.filename, m.mediaFileMetadata), url: m.baseUrl + (m.mimeType.startsWith('video/') ? '=dv' : '=d')
     }));
   }
 
   const mark = id => crypto.createHash('sha1').update(id).digest('hex');
 
+  const look = (name, m) => m?.width && m?.height &&
+    `${name}|${Math.min(m.width, m.height)}x${Math.max(m.width, m.height)}`;
+
   async function existing(dst) {
-    const done = { ids: new Set(), sums: new Set() };
+    const done = { ids: new Set(), sums: new Set(), looks: new Set() };
     let page = '';
     do {
       const d = await json(dst, `${DRIVE}/files?` + new URLSearchParams({
-        q: 'trashed=false', pageSize: 1000, pageToken: page, fields: 'nextPageToken,files(md5Checksum,appProperties)'
+        q: 'trashed=false', pageSize: 1000, pageToken: page, fields: 'nextPageToken,files(name,md5Checksum,appProperties,imageMediaMetadata(width,height),videoMediaMetadata(width,height))'
       }));
       for (const x of d.files) {
+        const key = look(x.name, x.imageMediaMetadata || x.videoMediaMetadata);
+        if (key) done.looks.add(key);
         if (x.md5Checksum) done.sums.add(x.md5Checksum);
         if (x.appProperties?.srcId) done.ids.add(x.appProperties.srcId);
       }
@@ -84,7 +89,7 @@ module.exports = (app, need) => {
   }
 
   async function copy(src, dst, f, done) {
-    if (done?.ids.has(mark(f.id))) return;
+    if (done?.ids.has(mark(f.id))) return 'skipped';
     const tmp = path.join(os.tmpdir(), crypto.randomBytes(8).toString('hex'));
     try {
       const r = await call(src, f.url);
@@ -95,7 +100,7 @@ module.exports = (app, need) => {
         const h = crypto.createHash('md5');
         for await (const chunk of fs.createReadStream(tmp)) h.update(chunk);
         sum = h.digest('hex');
-        if (done.sums.has(sum)) return;
+        if (done.sums.has(sum)) return 'skipped';
       }
       const file = () => ({ body: fs.createReadStream(tmp), duplex: 'half' });
       if (dst.kind === 'drive') {
@@ -116,6 +121,7 @@ module.exports = (app, need) => {
         if (status.code) throw new Error(status.message);
       }
       if (done) { done.ids.add(mark(f.id)); done.sums.add(sum); }
+      return 'done';
     } finally {
       fs.rmSync(tmp, { force: true });
     }
@@ -131,8 +137,12 @@ module.exports = (app, need) => {
       job.items.forEach(f => f.status = 'failed: ' + e.message);
       job.stop = true;
     }
+    for (const f of job.items)
+      if (done && (done.ids.has(mark(f.id)) || done.looks.has(f.key))) f.status = 'skipped';
+    job.scanning = false;
     for (const f of job.items) {
       if (job.stop) break;
+      if (f.status === 'skipped') continue;
       f.status = 'copying';
       try {
         if (src.kind === 'photos' && Date.now() - fresh > 45 * 60000) {
@@ -140,8 +150,7 @@ module.exports = (app, need) => {
           job.items.forEach(x => x.url = urls.get(x.id) || x.url);
           fresh = Date.now();
         }
-        await copy(src, dst, f, done);
-        f.status = 'done';
+        f.status = await copy(src, dst, f, done);
       } catch (e) {
         f.status = 'failed: ' + e.message;
       }
@@ -180,7 +189,7 @@ module.exports = (app, need) => {
   app.get('/transfer/state', admin, (req, res) => res.json({
     src: sides.src && { kind: sides.src.kind, email: sides.src.email },
     dst: sides.dst && { kind: sides.dst.kind, email: sides.dst.email },
-    job: job && { running: job.running, items: job.items.map(({ name, status }) => ({ name, status })) }
+    job: job && { running: job.running, scanning: job.scanning, items: job.items.map(({ name, status }) => ({ name, status })) }
   }));
   app.get('/transfer/files', admin, wrap(async (req, res) => {
     if (sides.src?.kind !== 'drive') throw new Error('Sign in to a Drive source first');
@@ -205,7 +214,7 @@ module.exports = (app, need) => {
       items = (await driveFiles(src)).filter(f => all || want.has(f.id));
     }
     if (!items.length) throw new Error('Nothing selected');
-    job = { running: true, items: items.map(f => ({ ...f, status: 'waiting' })) };
+    job = { running: true, scanning: true, items: items.map(f => ({ ...f, status: 'waiting' })) };
     run(src, dst);
     res.json({});
   }));
