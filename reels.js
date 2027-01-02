@@ -70,13 +70,14 @@ module.exports = (app, need, core) => {
 
   async function loadCache() {
     const f = (await core.list(master(), `name='${CACHE}' and trashed=false`, 'id'))[0];
-    if (!f) return { id: null, videos: {} };
-    return { videos: (await core.drive(master(), `/files/${f.id}?alt=media`)).videos || {}, id: f.id };
+    if (!f) return { id: null, videos: {}, running: false };
+    const d = await core.drive(master(), `/files/${f.id}?alt=media`);
+    return { videos: d.videos || {}, running: !!d.running, id: f.id };
   }
   async function saveCache(cache) {
     if (!cache.id) cache.id = (await core.drive(master(), '/files', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: CACHE }) })).id;
     await core.drive(master(), `https://www.googleapis.com/upload/drive/v3/files/${cache.id}?uploadType=media`, {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ videos: cache.videos })
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ videos: cache.videos, running: cache.running })
     });
   }
   const source = async (m, file) => download(`${API}/files/${m.id}?alt=media`, { Authorization: 'Bearer ' + await core.access(m.email) }, file);
@@ -107,7 +108,7 @@ module.exports = (app, need, core) => {
 
   async function scan(videos, cache) {
     const todo = videos.filter(m => !cache.videos[m.id]);
-    let n = 0;
+    let n = 0, limited = false;
     for (const m of todo) {
       status = `Watching video ${++n} of ${todo.length}`;
       const file = path.join(os.tmpdir(), 'scan-' + m.id);
@@ -117,16 +118,18 @@ module.exports = (app, need, core) => {
         const video = Number(m.size) < 14e6 ? inline(m.mimeType, fs.readFileSync(file)) : (big = await upload(file, m.mimeType)).part;
         const a = await gemini([{ text: 'Watch and listen to this video of a group of friends. Find only the really funny moments: laughter, jokes, teasing, surprises, and habits or running jokes such as someone pulling out a camera while others talk. Each moment is 3 to 8 seconds and starts and ends between sentences. If nothing is funny, return an empty list. Reply as JSON {"moments":[{"start":seconds,"end":seconds,"what":"who does or says what, with clothing or looks","score":1-10}]}' }, video]);
         cache.videos[m.id] = (a.moments || []).slice(0, 5);
-        if (n % 5 === 0) await saveCache(cache);
+        await saveCache(cache);
       } catch (e) {
         core.log('Video skipped: ' + e.message);
-        if (/free limit|GEMINI_API_KEY/.test(e.message)) break;
+        if (/free limit|GEMINI_API_KEY/.test(e.message)) { limited = true; break; }
+        // Remember unreadable videos so they are not tried again
+        if (/could not read/.test(e.message)) { cache.videos[m.id] = []; await saveCache(cache); }
       } finally {
         if (big) await big.remove();
         fs.rmSync(file, { force: true });
       }
     }
-    if (todo.length) await saveCache(cache);
+    return limited;
   }
 
   async function plan(moments, newYear) {
@@ -184,7 +187,9 @@ module.exports = (app, need, core) => {
       const videos = core.state().media.filter(m => m.mimeType.startsWith('video/') && Number(m.size) < 200e6);
       if (!videos.length) throw new Error('No videos found. Add a gallery account and tap Sync all');
       const cache = await loadCache();
-      await scan(videos, cache);
+      cache.running = true;
+      await saveCache(cache);
+      const limited = await scan(videos, cache);
       const moments = videos.flatMap(m => (cache.videos[m.id] || []).map((x, i) => ({ ...x, m, key: m.id + ':' + i })));
       const have = (await reels()).filter(r => r.appProperties.week === week() && r.appProperties.v === '3');
       const used = new Set();
@@ -202,13 +207,30 @@ module.exports = (app, need, core) => {
             if ((r.appProperties.week !== week() || r.appProperties.v !== '3') && r.appProperties.saved !== '1') await patch(r.id, { trashed: true });
         } catch (e) { failures++; status = e.message; core.log('Reel failed: ' + e.message); }
       }
-      status = failures >= 3 ? 'Stopped: ' + status : made >= 7 ? 'This week is ready' : `${made} videos made. More after more videos are watched; tap Make again.`;
+      status = failures >= 3 ? 'Stopped: ' + status : made >= 7 ? 'This week is ready' : `${made} videos made.`;
+      if (limited) status += ' Free AI limit reached; it tries again in 3 hours.';
+      cache.running = limited;
+      await saveCache(cache);
     } finally {
       clearInterval(awake);
       busy = false;
     }
   }
   const start = () => make().catch(e => { status = e.message; core.log(e.message); });
+
+  // Continue unfinished watching after a redeploy, or after the free limit
+  let checked = null, last = 0;
+  async function resume() {
+    const m = master();
+    if (!m || busy || (m === checked && Date.now() - last < 3 * 36e5)) return;
+    try {
+      const cache = await loadCache();
+      checked = m;
+      last = Date.now();
+      if (cache.running) start();
+    } catch (e) { core.log('Video resume: ' + e.message); }
+  }
+  setInterval(resume, 30000).unref();
 
   const wrap = fn => (req, res) => fn(req, res).catch(e => { if (!res.headersSent) res.status(400).json({ error: e.message }); });
 
