@@ -9,7 +9,7 @@ const FOLDER = E.MEDIA_FOLDER || '*';
 const BACKUP = 'drive-studio-master-backup.json';
 const API = 'https://www.googleapis.com/drive/v3';
 let state = { master: null, accounts: {}, media: [], logs: [], savedAt: null };
-const sessions = new Map(), pending = new Map(), tokens = new Map(), links = new Map(), thumbs = new Map();
+const pending = new Map(), tokens = new Map(), links = new Map(), thumbs = new Map();
 
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '2mb' }));
@@ -20,8 +20,13 @@ const wrap = fn => (req, res) => fn(req, res).catch(e => {
   if (!res.headersSent) res.status(500).json({ error: e.message });
 });
 const log = m => { state.logs.unshift(new Date().toISOString() + ' ' + m); state.logs = state.logs.slice(0, 100); };
-const sidOf = req => (/sid=(\w+)/.exec(req.headers.cookie || '') || [])[1];
-const role = req => sessions.get(sidOf(req));
+// Signed cookies keep people signed in after sleep or redeploy
+const sign = v => crypto.createHmac('sha256', E.TOKEN_KEY || E.ADMIN_PASSWORD || 'unset').update(v).digest('hex');
+const role = req => {
+  const [, r, exp, mac] = /sid=(admin|viewer)\.(\d+)\.([a-f0-9]{64})/.exec(req.headers.cookie || '') || [];
+  if (r && Number(exp) > Date.now() && same(mac, sign(r + '.' + exp))) return r;
+};
+const shareKey = (email, id) => sign('share|' + email + '|' + id);
 const need = admin => (req, res, next) => {
   if (!role(req) || (admin && role(req) !== 'admin')) return res.status(401).json({ error: 'Please sign in' });
   next();
@@ -76,20 +81,29 @@ async function list(email, q, fields) {
   } while (page);
   return files;
 }
+// Real capture time: camera data first, then the date in the file name
+function takenAt(exif, name) {
+  const m = /^(\d{4}):(\d\d):(\d\d) (\d\d:\d\d:\d\d)/.exec(exif || '');
+  if (m) return `${m[1]}-${m[2]}-${m[3]}T${m[4]}`;
+  const n = /(20\d\d)[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])(?:[-_ ]([01]\d|2[0-3])([0-5]\d)([0-5]\d))?/.exec(name);
+  if (n) return `${n[1]}-${n[2]}-${n[3]}T${n[4] || '12'}:${n[5] || '00'}:${n[6] || '00'}`;
+}
 async function sync(email) {
   const { storageQuota: s } = await drive(email, '/about?fields=storageQuota');
   Object.assign(state.accounts[email], { used: Number(s.usage || 0), limit: Number(s.limit || 0) });
   let files = [];
   if (email !== state.master) {
     const q = "trashed=false and (mimeType contains 'image/' or mimeType contains 'video/')";
-    const fields = 'id,name,mimeType,size,createdTime,webViewLink,thumbnailLink';
+    const fields = 'id,name,mimeType,size,createdTime,webViewLink,thumbnailLink,imageMediaMetadata(time,location)';
     if (FOLDER === '*') files = await list(email, q, fields);
     else {
       const folders = await list(email, `trashed=false and mimeType='application/vnd.google-apps.folder' and name='${FOLDER.replace(/'/g, "\\'")}'`, 'id');
       for (const f of folders) files = files.concat(await list(email, `${q} and '${f.id}' in parents`, fields));
     }
   }
-  files = files.map(({ thumbnailLink, ...f }) => {
+  files = files.map(({ thumbnailLink, imageMediaMetadata: meta, ...f }) => {
+    f.createdTime = takenAt(meta?.time, f.name) || f.createdTime;
+    if (meta?.location) f.gps = [meta.location.latitude, meta.location.longitude];
     if (thumbnailLink) links.set(email + f.id, thumbnailLink);
     return { ...f, email };
   });
@@ -135,12 +149,12 @@ app.post('/api/login', (req, res) => {
     r = 'admin';
     backup().catch(e => log(e.message));
   }
-  const sid = crypto.randomBytes(24).toString('hex');
-  sessions.set(sid, r);
-  res.cookie('sid', sid, { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 7 * 864e5 });
+  const body = r + '.' + (Date.now() + 30 * 864e5);
+  const sid = body + '.' + sign(body);
+  res.cookie('sid', sid, { httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: 30 * 864e5 });
   res.json({ role: r });
 });
-app.post('/api/logout', (req, res) => { sessions.delete(sidOf(req)); res.clearCookie('sid'); res.json({}); });
+app.post('/api/logout', (req, res) => { res.clearCookie('sid'); res.json({}); });
 
 app.get('/api/data', need(), (req, res) => {
   const admin = role(req) === 'admin';
@@ -201,7 +215,13 @@ app.post('/api/backup', need(true), wrap(async (req, res) => {
 }));
 app.post('/api/restore', need(true), wrap(async (req, res) => { await restore(); res.json({}); }));
 
-app.get('/media/:email/:id/:kind', need(), wrap(async (req, res) => {
+app.get('/api/share', need(), (req, res) => {
+  const { email, id } = req.query;
+  res.json({ url: '/share.html?' + new URLSearchParams({ email, id, k: shareKey(email, id) }) });
+});
+const allowed = (req, res, next) =>
+  role(req) || same(req.query.k || '', shareKey(req.params.email, req.params.id)) ? next() : res.sendStatus(401);
+app.get('/media/:email/:id/:kind', allowed, wrap(async (req, res) => {
   const { email, id, kind } = req.params;
   const item = state.media.find(m => m.email === email && m.id === id);
   if (!item) return res.sendStatus(404);
@@ -244,4 +264,6 @@ app.get('/media/:email/:id/:kind', need(), wrap(async (req, res) => {
 
 require('./transfer')(app, need, { state: () => state, list, drive, seal, unseal, log });
 require('./reels')(app, need, { state: () => state, list, drive, access, sync, restore, log });
+// Stay awake on Render
+if (E.RENDER_EXTERNAL_URL) setInterval(() => fetch(E.RENDER_EXTERNAL_URL + '/health').catch(() => {}), 10 * 60000);
 app.listen(E.PORT || 3000, () => console.log('Drive Studio running'));
