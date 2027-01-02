@@ -8,7 +8,7 @@ const E = process.env;
 const FOLDER = E.MEDIA_FOLDER || '*';
 const BACKUP = 'drive-studio-master-backup.json';
 const API = 'https://www.googleapis.com/drive/v3';
-let state = { master: null, accounts: {}, media: [], logs: [], savedAt: null, info: {} };
+let state = { master: null, accounts: {}, media: [], logs: [], savedAt: null, info: {}, faces: {}, people: [] };
 const pending = new Map(), tokens = new Map(), links = new Map(), thumbs = new Map();
 
 app.set('trust proxy', 1);
@@ -134,6 +134,8 @@ async function restore() {
   state.media = state.media.concat((b.media || []).filter(x => !have.has(x.email + x.id) && x.email !== m));
   state.savedAt = b.savedAt;
   state.info = { ...b.info, ...state.info };
+  state.faces = { ...b.faces, ...state.faces };
+  if (!state.people.length) state.people = b.people || [];
   log('Restored from backup');
 }
 
@@ -162,9 +164,9 @@ app.get('/api/data', need(), (req, res) => {
   res.json({
     role: role(req), folder: FOLDER,
     media: state.media.map(m => {
-      const i = state.info[m.name];
-      if (!i) return m;
-      return { ...m, createdTime: i.t ? new Date(i.t * 1000).toISOString() : m.createdTime, gps: i.g || m.gps, people: i.p };
+      const i = state.info[m.name] || {};
+      const found = (state.faces[m.email + m.id] || []).map(f => match(f.d)?.name).filter(Boolean);
+      return { ...m, createdTime: i.t ? new Date(i.t * 1000).toISOString() : m.createdTime, gps: i.g || m.gps, people: [...new Set([...(i.p || []), ...found])] };
     }).sort((a, b) => b.createdTime.localeCompare(a.createdTime)),
     master: admin ? state.master : null, savedAt: admin ? state.savedAt : null, logs: admin ? state.logs : [],
     accounts: admin ? Object.entries(state.accounts).map(([email, { refresh, ...a }]) => ({ email, ...a })) : []
@@ -227,6 +229,22 @@ app.post('/api/info', need(true), wrap(async (req, res) => {
   if (req.body.last) await backup();
   res.json({ matched: state.media.filter(m => state.info[m.name]).length });
 }));
+// Faces are found in the admin's browser; only numbers describing them are stored
+const distance = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
+const match = d => state.people.find(p => distance(p.d, d) < 0.5);
+app.get('/api/faces', need(true), (req, res) => res.json({ faces: state.faces, people: state.people }));
+app.post('/api/faces', need(true), wrap(async (req, res) => {
+  Object.assign(state.faces, req.body.faces);
+  if (req.body.last) await backup();
+  res.json({});
+}));
+app.post('/api/person', need(true), wrap(async (req, res) => {
+  const { name, d } = req.body;
+  state.people = state.people.filter(p => distance(p.d, d) >= 0.3);
+  if (name) state.people.push({ name: String(name).slice(0, 40), d });
+  await backup();
+  res.json({});
+}));
 app.get('/api/share', need(), (req, res) => {
   const { email, id } = req.query;
   res.json({ url: '/share.html?' + new URLSearchParams({ email, id, k: shareKey(email, id) }) });
@@ -242,9 +260,10 @@ app.get('/media/:email/:id/:kind', allowed, wrap(async (req, res) => {
 
   if (kind === 'thumb') {
     const k = email + id;
-    let hit = thumbs.get(k);
+    const size = req.query.big ? 1024 : 400;
+    let hit = thumbs.get(k + size);
     if (!hit) {
-      const get = async url => fetch(url.replace(/=s\d+$/, '=s400'), { headers: await auth() });
+      const get = async url => fetch(url.replace(/=s\d+$/, '=s' + size), { headers: await auth() });
       let r = links.has(k) && await get(links.get(k));
       if (!r || !r.ok) {
         const { thumbnailLink } = await drive(email, `/files/${id}?fields=thumbnailLink`);
@@ -254,7 +273,7 @@ app.get('/media/:email/:id/:kind', allowed, wrap(async (req, res) => {
       }
       if (!r.ok) return res.set('Cache-Control', 'no-store').sendStatus(r.status);
       hit = { type: r.headers.get('content-type'), body: Buffer.from(await r.arrayBuffer()) };
-      thumbs.set(k, hit);
+      thumbs.set(k + size, hit);
       if (thumbs.size > 1500) thumbs.delete(thumbs.keys().next().value);
     }
     return res.type(hit.type).send(hit.body);
@@ -274,7 +293,7 @@ app.get('/media/:email/:id/:kind', allowed, wrap(async (req, res) => {
   body.pipe(res);
 }));
 
-require('./transfer')(app, need, { state: () => state, list, drive, seal, unseal, log });
+require('./transfer')(app, need, { state: () => state, list, drive, seal, unseal, log, backup });
 require('./reels')(app, need, { state: () => state, list, drive, access, sync, restore, log });
 // Stay awake on Render
 if (E.RENDER_EXTERNAL_URL) setInterval(() => fetch(E.RENDER_EXTERNAL_URL + '/health').catch(() => {}), 10 * 60000);
