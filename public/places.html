@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Places - Drive Studio</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;padding:14px;max-width:1000px;margin:auto}
+#map{height:60vh;border-radius:16px}
+.place{border-bottom:1px solid #ddd;padding:12px 0;cursor:pointer}
+.place img{width:64px;height:64px;object-fit:cover;border-radius:8px;margin-right:4px}
+a{color:#000}
+</style>
+</head>
+<body>
+<p><a href="/#gallery">Back to gallery</a></p>
+<h1>Places</h1>
+<div id="map"></div>
+<div id="list">Loading…</div>
+<script>
+const map = L.map('map').setView([25.29, 51.53], 10);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap contributors', maxZoom: 19 }).addTo(map);
+fetch('/api/data').then(r => r.ok ? r.json() : Promise.reject()).then(({ media }) => {
+  const places = {};
+  media.filter(m => m.gps).forEach(m => (places[m.gps.map(x => x.toFixed(3)).join()] ||= []).push(m));
+  const rows = Object.values(places).map(items => {
+    const days = {};
+    items.forEach(m => (days[m.createdTime.slice(0, 10)] ||= []).push(new Date(m.createdTime).getTime()));
+    const minutes = Math.round(Object.values(days).reduce((sum, t) => sum + Math.max(...t) - Math.min(...t), 0) / 60000);
+    return { items, minutes, days: Object.keys(days).sort(), videos: items.filter(m => m.mimeType.startsWith('video/')).length };
+  }).sort((a, b) => b.minutes - a.minutes || b.items.length - a.items.length);
+  const list = document.getElementById('list');
+  list.textContent = rows.length ? '' : 'No photos with location yet.';
+  rows.forEach(p => {
+    const text = `${p.items.length - p.videos} photos, ${p.videos} videos, about ${Math.floor(p.minutes / 60)} h ${p.minutes % 60} min, ${p.days[0]} to ${p.days.at(-1)}`;
+    const dot = L.circleMarker(p.items[0].gps, { radius: Math.min(30, 7 + Math.sqrt(p.items.length) * 2), color: '#000' }).addTo(map).bindPopup(text);
+    const row = document.createElement('div');
+    row.className = 'place';
+    row.innerHTML = `<p><b>${text}</b></p>` + p.items.slice(0, 6).map(m => `<img loading="lazy" alt="" src="/media/${encodeURIComponent(m.email)}/${m.id}/thumb">`).join('');
+    row.onclick = () => { map.setView(p.items[0].gps, 16); dot.openPopup(); scrollTo(0, 0); };
+    list.append(row);
+  });
+}).catch(() => document.getElementById('list').textContent = 'Please sign in on the main page first.');
+</script>
+</body>
+</html>
