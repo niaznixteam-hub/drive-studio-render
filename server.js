@@ -88,6 +88,29 @@ function takenAt(exif, name) {
   const n = /(20\d\d)[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])(?:[-_ ]([01]\d|2[0-3])([0-5]\d)([0-5]\d))?/.exec(name);
   if (n) return `${n[1]}-${n[2]}-${n[3]}T${n[4] || '12'}:${n[5] || '00'}:${n[6] || '00'}`;
 }
+// Read date and location from inside the photo when Drive has none (open-source exifr)
+async function readExif(email, files) {
+  const exifr = require('exifr');
+  const todo = files.filter(f => f.mimeType.startsWith('image/') && !(f.imageMediaMetadata?.time && f.imageMediaMetadata?.location));
+  const known = new Map(state.media.filter(m => m.email === email && m.exif).map(m => [m.id, m.exif]));
+  let next = 0;
+  await Promise.all(Array.from({ length: 5 }, async () => {
+    while (next < todo.length) {
+      const f = todo[next++];
+      let x = known.get(f.id);
+      if (!x) {
+        try {
+          const r = await fetch(`${API}/files/${f.id}?alt=media`, { headers: { Authorization: 'Bearer ' + await access(email), Range: 'bytes=0-262143' } });
+          if (!r.ok) continue;
+          const buf = Buffer.from(await r.arrayBuffer());
+          const d = await exifr.parse(buf, { gps: true, reviveValues: false }).catch(() => null);
+          x = { time: d?.DateTimeOriginal, gps: d?.latitude ? [d.latitude, d.longitude] : undefined };
+        } catch { continue; }
+      }
+      f.exif = x;
+    }
+  }));
+}
 async function sync(email) {
   const { storageQuota: s } = await drive(email, '/about?fields=storageQuota');
   Object.assign(state.accounts[email], { used: Number(s.usage || 0), limit: Number(s.limit || 0) });
@@ -101,9 +124,11 @@ async function sync(email) {
       for (const f of folders) files = files.concat(await list(email, `${q} and '${f.id}' in parents`, fields));
     }
   }
+  await readExif(email, files);
   files = files.map(({ thumbnailLink, imageMediaMetadata: meta, ...f }) => {
-    f.createdTime = takenAt(meta?.time, f.name) || f.createdTime;
+    f.createdTime = takenAt(meta?.time || f.exif?.time, f.name) || f.createdTime;
     if (meta?.location) f.gps = [meta.location.latitude, meta.location.longitude];
+    else if (f.exif?.gps) f.gps = f.exif.gps;
     if (thumbnailLink) links.set(email + f.id, thumbnailLink);
     return { ...f, email };
   });
@@ -231,7 +256,11 @@ app.post('/api/info', need(true), wrap(async (req, res) => {
 }));
 // Faces are found in the admin's browser; only numbers describing them are stored
 const distance = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
-const match = d => state.people.find(p => distance(p.d, d) < 0.5);
+const match = d => {
+  let best, near = 0.52;
+  for (const p of state.people) { const x = distance(p.d, d); if (x < near) { near = x; best = p; } }
+  return best;
+};
 app.get('/api/faces', need(true), (req, res) => res.json({ faces: state.faces, people: state.people }));
 app.post('/api/faces', need(true), wrap(async (req, res) => {
   Object.assign(state.faces, req.body.faces);
@@ -239,9 +268,9 @@ app.post('/api/faces', need(true), wrap(async (req, res) => {
   res.json({});
 }));
 app.post('/api/person', need(true), wrap(async (req, res) => {
-  const { name, d } = req.body;
-  state.people = state.people.filter(p => distance(p.d, d) >= 0.3);
-  if (name) state.people.push({ name: String(name).slice(0, 40), d });
+  const { name, ds = [] } = req.body;
+  state.people = state.people.filter(p => ds.every(d => distance(p.d, d) >= 0.3));
+  if (name) for (const d of ds.slice(0, 12)) state.people.push({ name: String(name).trim().slice(0, 40), d });
   await backup();
   res.json({});
 }));
