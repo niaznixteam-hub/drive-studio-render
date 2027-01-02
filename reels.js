@@ -67,65 +67,88 @@ module.exports = (app, need, core) => {
   }
   const inline = (type, buf) => ({ inline_data: { mime_type: type, data: buf.toString('base64') } });
 
-  async function choose(pool, newYear) {
-    const found = [];
-    for (const m of pick(pool, 16)) {
-      try { found.push({ m, img: await thumb(m, 320) }); } catch {}
+  const CACHE = 'drive-studio-moments.json';
+  const hasAudio = file => new Promise(ok => execFile(ffmpeg(), ['-i', file], (e, o, err) => ok(/Audio:/.test(err))));
+
+  async function loadCache() {
+    const f = (await core.list(master(), `name='${CACHE}' and trashed=false`, 'id'))[0];
+    if (!f) return { id: null, videos: {} };
+    return { videos: (await core.drive(master(), `/files/${f.id}?alt=media`)).videos || {}, id: f.id };
+  }
+  async function saveCache(cache) {
+    if (!cache.id) cache.id = (await core.drive(master(), '/files', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: CACHE }) })).id;
+    await core.drive(master(), `https://www.googleapis.com/upload/drive/v3/files/${cache.id}?uploadType=media`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ videos: cache.videos })
+    });
+  }
+  const source = async (m, file) => download(`${API}/files/${m.id}?alt=media`, { Authorization: 'Bearer ' + await core.access(m.email) }, file);
+
+  async function scan(videos, cache) {
+    const todo = pick(videos.filter(m => !cache.videos[m.id]), 40);
+    let n = 0;
+    for (const m of todo) {
+      status = `Watching video ${++n} of ${todo.length}`;
+      const file = path.join(os.tmpdir(), 'scan-' + m.id);
+      try {
+        await source(m, file);
+        const a = await gemini([{ text: 'This is a video of a group of friends. List up to 3 funny or memorable moments, including habits or running jokes such as someone pulling out a camera while others talk. Reply as JSON {"moments":[{"start":seconds,"end":seconds,"what":"who does what, with clothing or looks","score":1-10}]}' }, inline(m.mimeType, fs.readFileSync(file))]);
+        cache.videos[m.id] = (a.moments || []).slice(0, 3);
+        if (n % 5 === 0) await saveCache(cache);
+      } catch (e) {
+        core.log('Video skipped: ' + e.message);
+        if (/free limit|GEMINI_API_KEY/.test(e.message)) break;
+      } finally {
+        fs.rmSync(file, { force: true });
+      }
     }
-    if (found.length < 3) throw new Error('Not enough photos or videos');
+    if (todo.length) await saveCache(cache);
+  }
+
+  async function plan(moments, newYear) {
     let answer = {};
     try {
-      const parts = [{ text: `These are numbered photos and video frames from a group of friends. Choose the 8 that make the best ${newYear ? 'New Year ' : ''}memory video: happy faces, friends together, moments that repeat. Skip screenshots, documents and blurry ones. Reply as JSON {"order":[numbers],"title":"short title","mood":"happy" or "calm" or "funny"}` }];
-      found.forEach((f, i) => parts.push({ text: 'Number ' + i }, inline('image/jpeg', f.img)));
-      answer = await gemini(parts);
-    } catch (e) { core.log('AI pick skipped: ' + e.message); }
-    const chosen = [...new Set(answer.order || [])].map(i => found[i]?.m).filter(Boolean).slice(0, 8);
+      const lines = moments.map((x, i) => `${i}: ${x.what} (score ${x.score}, ${x.m.createdTime.slice(0, 10)})`).join('\n');
+      answer = await gemini([{ text: `Moments from friends' videos:\n${lines}\nMake one ${newYear ? 'New Year ' : ''}compilation of 5 to 8 moments. Prefer one action or joke that repeats across different videos; otherwise the funniest. Reply as JSON {"order":[numbers],"title":"short funny title","mood":"happy" or "calm" or "funny"}` }]);
+    } catch (e) { core.log('AI plan skipped: ' + e.message); }
+    let chosen = [...new Set(answer.order || [])].map(i => moments[i]).filter(Boolean).slice(0, 8);
+    if (chosen.length < 3) chosen = [...moments].sort((a, b) => b.score - a.score).slice(0, 6);
     return {
-      items: chosen.length >= 3 ? chosen : found.slice(0, 8).map(f => f.m),
-      title: String(answer.title || 'Memories').replace(/[^\p{L}\p{N} ]/gu, '').slice(0, 40),
-      mood: newYear ? 'newyear' : SONGS[answer.mood] ? answer.mood : 'happy'
+      items: chosen,
+      title: String(answer.title || 'Best moments').replace(/[^\p{L}\p{N} ]/gu, '').slice(0, 40),
+      mood: newYear ? 'newyear' : SONGS[answer.mood] ? answer.mood : 'funny'
     };
   }
 
-  async function clip(m, dir, n, seconds) {
+  async function clip(x, dir, n, max) {
     const out = path.join(dir, `c${n}.mp4`), src = path.join(dir, `s${n}`);
-    const end = ['-t', String(seconds), '-an', '-vf', 'scale=480:854:force_original_aspect_ratio=decrease,pad=480:854:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p',
-      '-r', '24', '-c:v', 'libx264', '-preset', 'ultrafast', out];
-    const video = m.mimeType.startsWith('video/') && Number(m.size) < 60e6;
-    if (video) {
-      await download(`${API}/files/${m.id}?alt=media`, { Authorization: 'Bearer ' + await core.access(m.email) }, src);
-      let start = 0;
-      if (Number(m.size) < 14e6) {
-        try {
-          const a = await gemini([{ text: `Find the best ${Math.ceil(seconds)} second moment in this video. Reply as JSON {"start":seconds}` }, inline(m.mimeType, fs.readFileSync(src))]);
-          start = Math.max(0, Number(a.start) || 0);
-        } catch (e) { core.log('AI clip time skipped: ' + e.message); }
-      }
-      await run(['-ss', String(start), '-i', src, ...end]);
-      if (fs.statSync(out).size < 2000) await run(['-i', src, ...end]);
-    } else {
-      fs.writeFileSync(src, await thumb(m, 1280));
-      await run(['-loop', '1', '-i', src, ...end]);
-    }
+    await source(x.m, src);
+    const start = Math.max(0, Number(x.start) || 0);
+    const length = Math.min(max, Math.max(3, Number(x.end) - start || max));
+    const silent = await hasAudio(src) ? [] : ['-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo'];
+    await run(['-ss', String(start), '-i', src, ...silent, '-map', '0:v:0', '-map', silent.length ? '1:a' : '0:a:0', '-t', String(length),
+      '-vf', 'scale=480:854:force_original_aspect_ratio=decrease,pad=480:854:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p',
+      '-af', 'apad', '-r', '24', '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', '-ar', '44100', '-ac', '2', out]);
     fs.rmSync(src, { force: true });
     return out;
   }
 
-  async function one(pool, newYear) {
+  async function one(moments, newYear, used) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reel-'));
     try {
-      const { items, title, mood } = await choose(pool, newYear);
+      const { items, title, mood } = await plan(moments, newYear);
+      items.forEach(x => used.add(x.key));
       const clips = [];
-      for (const [n, m] of items.entries()) {
-        try { clips.push(await clip(m, dir, n, 30 / items.length)); } catch (e) { core.log('Clip skipped: ' + e.message); }
+      for (const [n, x] of items.entries()) {
+        try { clips.push(await clip(x, dir, n, Math.min(6, 30 / items.length))); } catch (e) { core.log('Clip skipped: ' + e.message); }
       }
       if (!clips.length) throw new Error('No clips could be made');
       const txt = path.join(dir, 'list.txt'), song = path.join(dir, 'song.mp3'), out = path.join(dir, 'reel.mp4');
       fs.writeFileSync(txt, clips.map(c => `file '${c}'`).join('\n'));
       await download(MUSIC + encodeURIComponent(pick(SONGS[mood], 1)[0] + '.mp3'), {}, song);
-      await run(['-f', 'concat', '-safe', '0', '-i', txt, '-stream_loop', '-1', '-i', song, '-map', '0:v', '-map', '1:a',
-        '-c:v', 'copy', '-c:a', 'aac', '-shortest', '-movflags', '+faststart', out]);
-      await save(out, `${newYear ? 'New Year - ' : ''}${title || 'Memories'}.mp4`);
+      await run(['-f', 'concat', '-safe', '0', '-i', txt, '-stream_loop', '-1', '-i', song,
+        '-filter_complex', "[1:a]volume=0.2[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]",
+        '-map', '0:v', '-map', '[a]', '-c:v', 'copy', '-c:a', 'aac', '-movflags', '+faststart', out]);
+      await save(out, `${newYear ? 'New Year - ' : ''}${title || 'Best moments'}.mp4`);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -137,24 +160,28 @@ module.exports = (app, need, core) => {
     busy = true;
     const awake = setInterval(() => E.RENDER_EXTERNAL_URL && fetch(E.RENDER_EXTERNAL_URL + '/health').catch(() => {}), 5 * 60000);
     try {
-      const all = core.state().media;
-      if (all.length < 3) throw new Error('No media yet. Add a gallery account and tap Sync all');
+      const videos = core.state().media.filter(m => m.mimeType.startsWith('video/') && Number(m.size) < 14e6);
+      if (!videos.length) throw new Error('No small videos found. Add a gallery account and tap Sync all');
+      const cache = await loadCache();
+      await scan(videos, cache);
+      const moments = videos.flatMap(m => (cache.videos[m.id] || []).map((x, i) => ({ ...x, m, key: m.id + ':' + i })));
       const have = (await reels()).filter(r => r.appProperties.week === week());
-      let failures = 0;
-      for (let n = have.length; n < 7 && failures < 3;) {
-        status = `Making video ${n + 1} of 7`;
-        const newYear = new Date().getMonth() === 0 && new Date().getDate() <= 14 && !have.some(r => r.name.startsWith('New Year')) && n === have.length;
-        const holiday = all.filter(m => /-(12-(2[5-9]|3\d)|01-0[12])T/.test(m.createdTime));
-        const month = pick(all, 1)[0].createdTime.slice(0, 7);
-        const same = all.filter(m => m.createdTime.startsWith(month));
+      const used = new Set();
+      let failures = 0, made = have.length;
+      while (made < 7 && failures < 3) {
+        const free = moments.filter(x => !used.has(x.key));
+        if (free.length < 3) break;
+        status = `Making video ${made + 1} of 7`;
+        const newYear = new Date().getMonth() === 0 && new Date().getDate() <= 14 && !have.some(r => r.name.startsWith('New Year')) && made === have.length;
+        const holiday = free.filter(x => /-(12-(2[5-9]|3\d)|01-0[12])T/.test(x.m.createdTime));
         try {
-          await one(newYear && holiday.length >= 3 ? holiday : same.length >= 16 ? same : all, newYear);
-          n++;
+          await one(pick(newYear && holiday.length >= 3 ? holiday : free, 60), newYear, used);
+          made++;
           for (const r of await reels())
             if (r.appProperties.week !== week() && r.appProperties.saved !== '1') await patch(r.id, { trashed: true });
         } catch (e) { failures++; status = e.message; core.log('Reel failed: ' + e.message); }
       }
-      status = failures >= 3 ? 'Stopped: ' + status : 'This week is ready';
+      status = failures >= 3 ? 'Stopped: ' + status : made >= 7 ? 'This week is ready' : `${made} videos made. More after more videos are watched; tap Make again.`;
     } finally {
       clearInterval(awake);
       busy = false;
@@ -166,9 +193,26 @@ module.exports = (app, need, core) => {
 
   app.get('/reels/list', need(), wrap(async (req, res) => {
     const all = master() ? await reels() : [];
-    res.json({ status, busy, reels: all.map(r => ({ id: r.id, name: r.name.replace(/\.mp4$/, ''), createdTime: r.createdTime, saved: r.appProperties.saved === '1' })) });
+    res.json({ status, busy, reels: all.map(r => ({ id: r.id, name: r.name.replace(/\.mp4$/, ''), createdTime: r.createdTime, saved: r.appProperties.saved === '1', likes: Number(r.appProperties.likes || 0) })) });
   }));
-  app.post('/reels/make', need(true), (req, res) => { start(); res.json({}); });
+  app.post('/reels/make', need(true), wrap(async (req, res) => {
+    if (req.body.fresh && !busy)
+      for (const r of await reels()) if (r.appProperties.saved !== '1') await patch(r.id, { trashed: true });
+    start();
+    res.json({});
+  }));
+  let likes = Promise.resolve();
+  app.post('/reels/like', need(), wrap(async (req, res) => {
+    const step = likes.then(async () => {
+      const r = (await reels()).find(x => x.id === req.body.id);
+      if (!r) throw new Error('Video not found');
+      const n = Math.max(0, Number(r.appProperties.likes || 0) + (req.body.on ? 1 : -1));
+      await patch(r.id, { appProperties: { likes: String(n) } });
+      return n;
+    });
+    likes = step.catch(() => {});
+    res.json({ likes: await step });
+  }));
   app.post('/reels/save', need(), wrap(async (req, res) => {
     if (!(await reels()).some(r => r.id === req.body.id)) throw new Error('Video not found');
     await patch(req.body.id, { appProperties: { saved: '1' } });
@@ -187,6 +231,7 @@ module.exports = (app, need, core) => {
     res.status(r.status);
     for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges'])
       if (r.headers.get(h)) res.set(h, r.headers.get(h));
+    if (req.query.dl) res.attachment('drive-studio-reel.mp4');
     const body = Readable.fromWeb(r.body);
     body.on('error', () => res.destroy());
     res.on('close', () => body.destroy());
