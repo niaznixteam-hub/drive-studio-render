@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>People - Drive Studio</title>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.14/dist/face-api.js"></script>
+<style>
+body{font-family:system-ui,sans-serif;max-width:900px;margin:auto;padding:20px}
+button{font:inherit;padding:12px 18px;border-radius:24px;border:0;background:#000;color:#fff;cursor:pointer}
+#list{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:18px;margin-top:20px;text-align:center}
+canvas{width:120px;height:120px;border-radius:50%;box-shadow:0 8px 24px #0003}
+input{width:100%;font:inherit;text-align:center;border:0;border-bottom:1px solid #ccc;padding:6px}
+a{color:#000}
+</style>
+</head>
+<body>
+<p><a href="/#gallery">Back to gallery</a></p>
+<h1>People</h1>
+<button id="scan">Scan faces</button> <span id="status"></span>
+<div id="list"></div>
+<script>
+const $ = s => document.querySelector(s);
+const MODELS = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.14/model/';
+const url = m => `/media/${encodeURIComponent(m.email)}/${m.id}/thumb?big=1`;
+const distance = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
+let media = [], faces = {}, people = [];
+
+async function api(path, body) {
+  const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+  if (!r.ok) throw new Error(r.status === 401 ? 'Sign in as admin first' : 'Request failed');
+  return r.json();
+}
+const image = src => new Promise((ok, no) => {
+  const i = new Image();
+  i.onload = () => ok(i);
+  i.onerror = no;
+  i.src = src;
+});
+
+function show() {
+  const groups = [];
+  for (const m of media) for (const f of faces[m.email + m.id] || []) {
+    const g = groups.find(g => distance(g.d, f.d) < 0.5);
+    if (g) g.count++;
+    else groups.push({ d: f.d, box: f.box, m, count: 1 });
+  }
+  $('#list').innerHTML = '';
+  groups.filter(g => g.count >= 3).sort((a, b) => b.count - a.count).slice(0, 60).forEach(g => {
+    const card = document.createElement('div'), canvas = document.createElement('canvas'), input = document.createElement('input');
+    canvas.width = canvas.height = 240;
+    image(url(g.m)).then(i => {
+      const [x, y, w, h] = g.box, side = Math.max(w * i.width, h * i.height) * 1.4;
+      canvas.getContext('2d').drawImage(i, (x + w / 2) * i.width - side / 2, (y + h / 2) * i.height - side / 2, side, side, 0, 0, 240, 240);
+    }).catch(() => {});
+    input.placeholder = 'Add name';
+    input.value = people.find(p => distance(p.d, g.d) < 0.5)?.name || '';
+    input.onchange = async () => {
+      await api('/api/person', { name: input.value.trim(), d: g.d }).catch(e => alert(e.message));
+      people = (await api('/api/faces')).people;
+    };
+    card.append(canvas, input, `${g.count} photos`);
+    $('#list').append(card);
+  });
+}
+
+$('#scan').onclick = async () => {
+  $('#scan').disabled = true;
+  try {
+    $('#status').textContent = 'Loading face models…';
+    await Promise.all(['ssdMobilenetv1', 'faceLandmark68Net', 'faceRecognitionNet'].map(n => faceapi.nets[n].loadFromUri(MODELS)));
+    const todo = media.filter(m => !faces[m.email + m.id]);
+    let batch = {};
+    for (const [n, m] of todo.entries()) {
+      $('#status').textContent = `Scanning ${n + 1} of ${todo.length}`;
+      try {
+        const i = await image(url(m));
+        const found = await faceapi.detectAllFaces(i).withFaceLandmarks().withFaceDescriptors();
+        faces[m.email + m.id] = batch[m.email + m.id] = found.map(f => {
+          const b = f.detection.box;
+          return { d: Array.from(f.descriptor, v => Math.round(v * 1000) / 1000), box: [b.x / i.width, b.y / i.height, b.width / i.width, b.height / i.height] };
+        });
+      } catch {}
+      if ((n + 1) % 20 === 0) { await api('/api/faces', { faces: batch, last: (n + 1) % 100 === 0 }); batch = {}; show(); }
+    }
+    await api('/api/faces', { faces: batch, last: true });
+    $('#status').textContent = 'Done. Type a name under each face.';
+    show();
+  } catch (e) { $('#status').textContent = e.message; }
+  $('#scan').disabled = false;
+};
+
+Promise.all([api('/api/data'), api('/api/faces')]).then(([data, saved]) => {
+  media = data.media;
+  faces = saved.faces;
+  people = saved.people;
+  show();
+}).catch(e => $('#status').textContent = e.message);
+</script>
+</body>
+</html>
