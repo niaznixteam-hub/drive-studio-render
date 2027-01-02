@@ -105,7 +105,7 @@ function login() {
 
 function gallery() {
   const emails = [...new Set(data.media.map(m => m.email))];
-  $('#app').innerHTML = `<h1>Memories</h1><div id="saved"></div><div class="row">
+  $('#app').innerHTML = `<h1>Memories</h1><p><a class="btn" href="/places.html">Places map</a></p><div id="saved"></div><div class="row">
   <input id="q" placeholder="Search by name">
   <select id="type"><option value="">Photos and videos</option><option value="image">Photos</option><option value="video">Videos</option></select>
   <select id="account"><option value="">Everyone</option>${emails.map(e => `<option>${esc(e)}</option>`).join('')}</select></div><div id="list"></div>`;
@@ -137,14 +137,32 @@ onscroll = () => {
   }
 };
 
+let current = 0, startX = 0;
 function view(i) {
-  const m = shown[i = (i + shown.length) % shown.length], box = $('#box');
+  current = (i + shown.length) % shown.length;
+  const m = shown[current], box = $('#box');
   box.innerHTML = `${isVideo(m) ? `<video src="${src(m, 'file')}" controls autoplay playsinline></video>` : `<img src="${src(m, 'file')}" alt="">`}
-  <div class="row"><button onclick="view(${i - 1})">Previous</button><button onclick="view(${i + 1})">Next</button>
-  <a class="btn" href="${src(m, 'file')}?dl=1">Download</a><a class="btn" target="_blank" rel="noopener" href="${esc(m.webViewLink)}">Open in Drive</a>
+  <p>${new Date(m.createdTime).toLocaleString('en')} · ${current + 1} of ${shown.length}</p>
+  <div class="row"><button onclick="view(current - 1)">‹</button><button onclick="view(current + 1)">›</button>
+  <button onclick="share()">Share</button><a class="btn" href="${src(m, 'file')}?dl=1">Download</a>
   <button class="hot" onclick="$('#box').close()">Close</button></div>`;
   if (!box.open) box.showModal();
 }
+async function share() {
+  const m = shown[current];
+  const { url } = await api('/api/share?' + new URLSearchParams({ email: m.email, id: m.id }));
+  const link = location.origin + url;
+  if (navigator.share) return navigator.share({ url: link }).catch(() => {});
+  prompt('Copy this link', link);
+}
+$('#box').addEventListener('touchstart', e => startX = e.touches[0].clientX, { passive: true });
+$('#box').addEventListener('touchend', e => {
+  const move = e.changedTouches[0].clientX - startX;
+  if (Math.abs(move) > 60) view(current + (move < 0 ? 1 : -1));
+});
+addEventListener('keydown', e => {
+  if ($('#box').open && e.key.startsWith('Arrow')) view(current + (e.key === 'ArrowLeft' ? -1 : 1));
+});
 $('#box').onclose = () => $('#box').innerHTML = '';
 
 function reels() {
